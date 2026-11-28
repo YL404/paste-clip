@@ -81,6 +81,15 @@ private final class ClipCellView: NSTableCellView {
     static let identifier = NSUserInterfaceItemIdentifier("ClipCell")
     static let font = NSFont.systemFont(ofSize: NSFont.systemFontSize)
     static let subtitleFont = NSFont.monospacedDigitSystemFont(ofSize: NSFont.smallSystemFontSize, weight: .regular)
+    /// Non-vibrant dynamic colors keep unselected rows off Liquid Glass's vibrant compositor,
+    /// matching how the dimmed link suffix renders across every row rather than only the selection.
+    private static let subtitleColor = NSColor(name: nil) { appearance in
+        let base: NSColor = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? .white : .black
+        return base.withAlphaComponent(0.35)
+    }
+    private static let emphasizedSubtitleColor = NSColor(name: nil) { _ in
+        NSColor.alternateSelectedControlTextColor.withAlphaComponent(0.5)
+    }
     /// A translucent highlighter; weaker on selected rows so it doesn't muddy the selection color.
     static let matchColor = NSColor.systemYellow.withAlphaComponent(0.4)
     static let emphasizedMatchColor = NSColor.systemYellow.withAlphaComponent(0.2)
@@ -115,7 +124,7 @@ private final class ClipCellView: NSTableCellView {
         label.setContentHuggingPriority(.defaultLow - 1, for: .horizontal)
 
         subtitleLabel.font = Self.subtitleFont
-        subtitleLabel.textColor = .quaternaryLabelColor
+        updateSubtitleColor()
         subtitleLabel.lineBreakMode = .byTruncatingTail
         subtitleLabel.maximumNumberOfLines = 1
         subtitleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
@@ -182,6 +191,7 @@ private final class ClipCellView: NSTableCellView {
         textField?.attributedStringValue = Self.attributedText(text, emphasized: backgroundStyle == .emphasized)
         subtitleLabel.stringValue = subtitle ?? ""
         subtitleLabel.isHidden = subtitle == nil
+        updateSubtitleColor()
         thumbnailView.image = thumbnail
         thumbnailView.isHidden = thumbnail == nil
         accessoryLabel.stringValue = accessory ?? ""
@@ -200,14 +210,18 @@ private final class ClipCellView: NSTableCellView {
         accessoryLabel.isHidden = true
     }
 
-    /// The attributed text carries its own colors, and labels inside stack views
-    /// do not update automatically, so all follow the selection style explicitly.
+    /// The attributed text and subtitle carry their own colors, and accessory sits inside a
+    /// stack view where labels do not update automatically, so all follow the selection style explicitly.
     override var backgroundStyle: NSView.BackgroundStyle {
         didSet {
-            subtitleLabel.cell?.backgroundStyle = backgroundStyle
+            updateSubtitleColor()
             accessoryLabel.cell?.backgroundStyle = backgroundStyle
             textField?.attributedStringValue = Self.attributedText(text, emphasized: backgroundStyle == .emphasized)
         }
+    }
+
+    private func updateSubtitleColor() {
+        subtitleLabel.textColor = backgroundStyle == .emphasized ? Self.emphasizedSubtitleColor : Self.subtitleColor
     }
 
     @available(*, unavailable)
