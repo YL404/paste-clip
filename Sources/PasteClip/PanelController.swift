@@ -115,7 +115,7 @@ private final class ClipCellView: NSTableCellView {
         label.setContentHuggingPriority(.defaultLow - 1, for: .horizontal)
 
         subtitleLabel.font = Self.subtitleFont
-        subtitleLabel.textColor = .tertiaryLabelColor
+        subtitleLabel.textColor = .quaternaryLabelColor
         subtitleLabel.lineBreakMode = .byTruncatingTail
         subtitleLabel.maximumNumberOfLines = 1
         subtitleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
