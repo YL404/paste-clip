@@ -27,4 +27,4 @@
 
 - 默认直接在本地 `main` 开发；仅在并行冲突、高风险实验或需保持 `main` 可构建时新建分支/worktree（先告知用户，合并后删除）。
 - 验证通过后按文件名暂存并提交，不用 `git add -A`。提交信息用英文 Conventional Commits：`<type>(<scope>): <subject>`（scope 用模块名如 `store`/`panel`/`pasteboard`/`thumbnail`，subject 小写祈使句 ≤72 字符）。
-- `.agents/skills/` 提供 `swift-concurrency`（并发问题）和 `swift-practical-patterns`（AppKit/构建等实现决策）。
+- `.agents/skills/swift-engineering` 提供统一 Swift/SwiftUI 工程基准，覆盖并发、AppKit/构建等实现决策。
