@@ -9,7 +9,9 @@ Requires macOS 26.
 - Records plain-text and image copies; when a copy has both, the text wins. History has no size limit.
 - Opens a Liquid Glass panel at the mouse position with a global shortcut (default ⇧⌘V, configurable in Settings).
 - Full-text search, including Chinese, with a yellow highlighter on matches.
+- Shows the source app icon beside each clip and its name in the preview card.
 - Shows a thumbnail for web links and the cover for YouTube links.
+- Shows a swatch and RGB preview for hex colors (`#RGB`, `#RGBA`, `#RRGGBB`, `#RRGGBBAA`), monospaced typography for JSON and code snippets, and a checkerboard backdrop behind transparent images.
 - Keeps the original image as PNG; GIFs keep only their first frame. Image rows show a thumbnail and `图片 宽×高`, which is searchable. Selecting an image previews it with its dimensions, file size, and copy time.
 - Deleted clips go to a trash and are removed for good after 30 days.
 - Image files are removed when their last clip is deleted for good.

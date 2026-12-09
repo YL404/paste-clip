@@ -3,6 +3,12 @@ import Foundation
 import SQLite3
 import AppKit
 
+/// The app that was frontmost when a clip was copied.
+nonisolated struct ClipSource: Equatable, Sendable {
+    let bundleID: String
+    let name: String
+}
+
 /// One row as shown in the panel list. The full text is loaded only when pasting or previewing.
 struct Clip: Equatable {
     let id: Int64
@@ -13,6 +19,9 @@ struct Clip: Equatable {
     /// nil for a text clip; the SHA256 of the stored PNG for an image clip.
     let image: Data?
     let imageSize: CGSize?
+    /// Bundle ID and display name of the app the clip was copied from; nil for older rows.
+    let sourceBundleID: String?
+    let sourceApp: String?
     /// When the clip was last copied, pasted from history, or restored.
     let usedAt: Date
     /// When the clip was moved to the trash; nil in the history.
@@ -77,6 +86,8 @@ final class ClipStore {
                 image BLOB,
                 image_width INTEGER,
                 image_height INTEGER,
+                source_bundle_id TEXT,
+                source_app TEXT,
                 used_at REAL NOT NULL,
                 deleted_at REAL
             );
@@ -109,7 +120,7 @@ final class ClipStore {
         try pruneImageFiles()
     }
 
-    /// Databases from before image support lack the four image columns.
+    /// Adds columns introduced in later schemas to existing databases.
     private func migrate() throws {
         var columns: Set<String> = []
         try run("PRAGMA table_info(clips)", [], row: { statement in
@@ -118,6 +129,7 @@ final class ClipStore {
         for (name, type) in [
             ("kind", "INTEGER NOT NULL DEFAULT 0"),
             ("image", "BLOB"), ("image_width", "INTEGER"), ("image_height", "INTEGER"),
+            ("source_bundle_id", "TEXT"), ("source_app", "TEXT"),
         ] where !columns.contains(name) {
             try exec("ALTER TABLE clips ADD COLUMN \(name) \(type)")
         }
@@ -147,7 +159,7 @@ final class ClipStore {
 
     /// Adds `text` to the top of the history. Text already in the history moves to the top instead.
     /// `usedAt` lets imports keep their original order; an existing clip never moves back in time.
-    func record(_ text: String, usedAt: Date = Date()) throws {
+    func record(_ text: String, source: ClipSource? = nil, usedAt: Date = Date()) throws {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         let preview = trimmed.prefix(Self.previewLength * 4)
@@ -155,25 +167,40 @@ final class ClipStore {
             .joined(separator: " ")
             .prefix(Self.previewLength)
         try run("""
-            INSERT INTO clips (text, hash, preview, link, used_at) VALUES (?, ?, ?, ?, ?)
-            ON CONFLICT (kind, hash) WHERE deleted_at IS NULL DO UPDATE SET used_at = max(used_at, excluded.used_at)
+            INSERT INTO clips (text, hash, preview, link, source_bundle_id, source_app, used_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT (kind, hash) WHERE deleted_at IS NULL DO UPDATE SET
+                used_at = max(used_at, excluded.used_at),
+                source_bundle_id = COALESCE(excluded.source_bundle_id, clips.source_bundle_id),
+                source_app = COALESCE(excluded.source_app, clips.source_app)
             """,
             .text(text), .blob(Data(SHA256.hash(data: Data(text.utf8)))), .text(String(preview)),
-            Link.webURL(in: trimmed).map { .text($0.absoluteString) } ?? .null, .real(usedAt.timeIntervalSince1970))
+            Link.webURL(in: trimmed).map { .text($0.absoluteString) } ?? .null,
+            source.map { .text($0.bundleID) } ?? .null,
+            source.map { .text($0.name) } ?? .null,
+            .real(usedAt.timeIntervalSince1970))
     }
 
     /// Adds a copied image to the top of the history. The original PNG is written once and
     /// shared by any later clip with the same bytes, including one in the trash.
-    func record(_ image: ClipImage, thumbnail: Data? = nil, thumbnailSize: CGSize = .zero, usedAt: Date = Date()) throws {
+    func record(_ image: ClipImage, thumbnail: Data? = nil, thumbnailSize: CGSize = .zero,
+                source: ClipSource? = nil, usedAt: Date = Date()) throws {
         let digest = try images.store(image, thumbnail: thumbnail, thumbnailSize: thumbnailSize)
         let preview = image.searchText
         try run("""
-            INSERT INTO clips (text, hash, preview, link, kind, image, image_width, image_height, used_at)
-            VALUES (?, ?, ?, NULL, 1, ?, ?, ?, ?)
-            ON CONFLICT (kind, hash) WHERE deleted_at IS NULL DO UPDATE SET used_at = max(used_at, excluded.used_at)
+            INSERT INTO clips (text, hash, preview, link, kind, image, image_width, image_height,
+                               source_bundle_id, source_app, used_at)
+            VALUES (?, ?, ?, NULL, 1, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT (kind, hash) WHERE deleted_at IS NULL DO UPDATE SET
+                used_at = max(used_at, excluded.used_at),
+                source_bundle_id = COALESCE(excluded.source_bundle_id, clips.source_bundle_id),
+                source_app = COALESCE(excluded.source_app, clips.source_app)
             """,
             .text(preview), .blob(digest), .text(preview), .blob(digest),
-            .int(Int64(image.width)), .int(Int64(image.height)), .real(usedAt.timeIntervalSince1970))
+            .int(Int64(image.width)), .int(Int64(image.height)),
+            source.map { .text($0.bundleID) } ?? .null,
+            source.map { .text($0.name) } ?? .null,
+            .real(usedAt.timeIntervalSince1970))
         // A duplicate leaves the newly written file unreferenced; it is cleaned at launch.
     }
 
@@ -265,7 +292,8 @@ final class ClipStore {
             """
             SELECT c.id, c.preview, c.link, c.kind = 0 AND trim(c.text, char(32, 9, 10, 13)) <> c.preview,
                 c.image, c.image_width, c.image_height, c.used_at, c.deleted_at, p.position,
-                CASE WHEN p.position > 0 THEN substr(c.text, max(1, p.position - \(Self.matchLead)), \(Self.excerptLength)) END
+                CASE WHEN p.position > 0 THEN substr(c.text, max(1, p.position - \(Self.matchLead)), \(Self.excerptLength)) END,
+                c.source_bundle_id, c.source_app
             FROM (
                 SELECT id, \(order) AS sort, \(position) AS position FROM clips
                 WHERE \(filter) ORDER BY \(order) DESC LIMIT ? OFFSET ?
@@ -286,6 +314,8 @@ final class ClipStore {
                 isAbridged: sqlite3_column_int(statement, 3) != 0,
                 image: Self.blob(statement, 4),
                 imageSize: Self.imageSize(statement, 5, 6),
+                sourceBundleID: Self.string(statement, 11),
+                sourceApp: Self.string(statement, 12),
                 usedAt: Date(timeIntervalSince1970: sqlite3_column_double(statement, 7)),
                 deletedAt: Self.date(statement, 8),
                 matchExcerpt: excerpt

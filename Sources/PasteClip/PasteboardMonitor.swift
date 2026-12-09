@@ -17,13 +17,13 @@ final class PasteboardMonitor {
     ]
 
     private let pasteboard = NSPasteboard.general
-    private let onText: (String) -> Void
-    private let onImage: (Data) -> Void
+    private let onText: (String, ClipSource?) -> Void
+    private let onImage: (Data, ClipSource?) -> Void
     private let onAccessDenied: () -> Void
     private var changeCount: Int
     private var timer: Timer?
 
-    init(onText: @escaping (String) -> Void, onImage: @escaping (Data) -> Void,
+    init(onText: @escaping (String, ClipSource?) -> Void, onImage: @escaping (Data, ClipSource?) -> Void,
          onAccessDenied: @escaping () -> Void) {
         self.onText = onText
         self.onImage = onImage
@@ -67,22 +67,31 @@ final class PasteboardMonitor {
         }
         // Skip items marked as concealed or transient before reading their contents.
         guard let types = pasteboard.types, Self.ignoredTypes.isDisjoint(with: types) else { return }
+        let source = Self.frontmostSource()
         // A plain-text flavor takes priority, so copying an image together with its URL
         // still records the text, as before.
         if let text = pasteboard.string(forType: .string) {
-            onText(text)
+            onText(text, source)
             return
         }
         for type in Self.imageTypes {
             guard let data = pasteboard.data(forType: type) else { continue }
-            onImage(data)
+            onImage(data, source)
             return
         }
         // Some apps declare a single image flavor under a less common UTI.
         for type in types where !Self.imageTypes.contains(type) && UTType(type.rawValue)?.conforms(to: .image) == true {
             guard let data = pasteboard.data(forType: type) else { continue }
-            onImage(data)
+            onImage(data, source)
             return
         }
+    }
+
+    private static func frontmostSource() -> ClipSource? {
+        guard let app = NSWorkspace.shared.frontmostApplication,
+              let bundleID = app.bundleIdentifier, !bundleID.isEmpty,
+              bundleID != Bundle.main.bundleIdentifier
+        else { return nil }
+        return ClipSource(bundleID: bundleID, name: app.localizedName ?? bundleID)
     }
 }

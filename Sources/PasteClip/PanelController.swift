@@ -98,18 +98,32 @@ private final class ClipCellView: NSTableCellView {
     static let spacing: CGFloat = 8
     static let subtitleSpacing: CGFloat = 2
     static let accessoryFont = NSFont.monospacedDigitSystemFont(ofSize: NSFont.systemFontSize, weight: .regular)
+    static let sourceIconSize = AppIconCache.size
+    static let colorSwatchSize: CGFloat = 20
     /// Gap between the row edge and the thumbnail.
     static let imageInset: CGFloat = 4
     /// Height of a row whose thumbnail sits right of the text.
     static let imageRowHeight = imageInset + ThumbnailCache.size.height + imageInset
+    private static let fallbackIcon: NSImage? = {
+        let config = NSImage.SymbolConfiguration(pointSize: 13, weight: .regular)
+        return NSImage(systemSymbolName: "doc.on.clipboard", accessibilityDescription: nil)?
+            .withSymbolConfiguration(config)
+    }()
 
+    private let sourceIconView = NSImageView()
     private let subtitleLabel = NSTextField(labelWithString: "")
     private let accessoryLabel = NSTextField(labelWithString: "")
+    private let colorSwatchView = ColorSwatchView()
     private let thumbnailView = NSImageView()
+    private var isFallbackIcon = false
 
     init() {
         super.init(frame: .zero)
         identifier = Self.identifier
+        sourceIconView.imageScaling = .scaleProportionallyDown
+        sourceIconView.setContentHuggingPriority(.required, for: .horizontal)
+        sourceIconView.setContentCompressionResistancePriority(.required, for: .horizontal)
+
         accessoryLabel.font = Self.accessoryFont
         accessoryLabel.textColor = .secondaryLabelColor
         accessoryLabel.setContentHuggingPriority(.defaultHigh, for: .horizontal)
@@ -140,18 +154,26 @@ private final class ClipCellView: NSTableCellView {
         // The text column stretches, so the accessory sits at the trailing edge.
         textStack.setContentHuggingPriority(.defaultLow - 1, for: .horizontal)
 
+        colorSwatchView.cornerRadius = 5
+        colorSwatchView.tileSize = 4
+        colorSwatchView.isHidden = true
+
         thumbnailView.imageScaling = .scaleAxesIndependently
         thumbnailView.wantsLayer = true
         thumbnailView.layer?.cornerRadius = 6
         thumbnailView.layer?.masksToBounds = true
 
-        // Hidden views are detached from the stack, so rows without a thumbnail end with the text.
-        let stack = NSStackView(views: [textStack, accessoryLabel, thumbnailView])
+        // Hidden views are detached from the stack, so rows without a swatch or thumbnail end with the text.
+        let stack = NSStackView(views: [sourceIconView, textStack, accessoryLabel, colorSwatchView, thumbnailView])
         stack.spacing = Self.spacing
         stack.translatesAutoresizingMaskIntoConstraints = false
         addSubview(stack)
         textField = label
         NSLayoutConstraint.activate([
+            sourceIconView.widthAnchor.constraint(equalToConstant: Self.sourceIconSize.width),
+            sourceIconView.heightAnchor.constraint(equalToConstant: Self.sourceIconSize.height),
+            colorSwatchView.widthAnchor.constraint(equalToConstant: Self.colorSwatchSize),
+            colorSwatchView.heightAnchor.constraint(equalToConstant: Self.colorSwatchSize),
             thumbnailView.widthAnchor.constraint(equalToConstant: ThumbnailCache.size.width),
             thumbnailView.heightAnchor.constraint(equalToConstant: ThumbnailCache.size.height),
             stack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: Self.imageInset),
@@ -186,12 +208,26 @@ private final class ClipCellView: NSTableCellView {
     private var text = RowText(string: "")
 
     /// `subtitle` sits below the main text (e.g. relative copy time); `accessory` is short trailing text.
-    func configure(text: RowText, subtitle: String?, thumbnail: NSImage?, accessory: String?) {
+    func configure(text: RowText, subtitle: String?, sourceIcon: NSImage?,
+                   color: HexColor?, thumbnail: NSImage?, accessory: String?) {
         self.text = text
-        textField?.attributedStringValue = Self.attributedText(text, emphasized: backgroundStyle == .emphasized)
+        let emphasized = backgroundStyle == .emphasized
+        textField?.attributedStringValue = Self.attributedText(text, emphasized: emphasized)
+        if let sourceIcon {
+            isFallbackIcon = false
+            sourceIconView.image = sourceIcon
+            sourceIconView.contentTintColor = nil
+        } else {
+            isFallbackIcon = true
+            sourceIconView.image = Self.fallbackIcon
+            updateSourceIconTint()
+        }
         subtitleLabel.stringValue = subtitle ?? ""
         subtitleLabel.isHidden = subtitle == nil
         updateSubtitleColor()
+        colorSwatchView.color = color
+        colorSwatchView.isEmphasized = emphasized
+        colorSwatchView.isHidden = color == nil
         thumbnailView.image = thumbnail
         thumbnailView.isHidden = thumbnail == nil
         accessoryLabel.stringValue = accessory ?? ""
@@ -202,26 +238,40 @@ private final class ClipCellView: NSTableCellView {
         super.prepareForReuse()
         text = RowText(string: "")
         textField?.attributedStringValue = NSAttributedString()
+        isFallbackIcon = false
+        sourceIconView.image = nil
+        sourceIconView.contentTintColor = nil
         subtitleLabel.stringValue = ""
         subtitleLabel.isHidden = true
+        colorSwatchView.color = nil
+        colorSwatchView.isEmphasized = false
+        colorSwatchView.isHidden = true
         thumbnailView.image = nil
         thumbnailView.isHidden = true
         accessoryLabel.stringValue = ""
         accessoryLabel.isHidden = true
     }
 
-    /// The attributed text and subtitle carry their own colors, and accessory sits inside a
-    /// stack view where labels do not update automatically, so all follow the selection style explicitly.
+    /// The attributed text, subtitle, fallback icon, and swatch border carry their own colors,
+    /// and accessory sits inside a stack view where labels do not update automatically.
     override var backgroundStyle: NSView.BackgroundStyle {
         didSet {
+            let emphasized = backgroundStyle == .emphasized
             updateSubtitleColor()
+            updateSourceIconTint()
+            colorSwatchView.isEmphasized = emphasized
             accessoryLabel.cell?.backgroundStyle = backgroundStyle
-            textField?.attributedStringValue = Self.attributedText(text, emphasized: backgroundStyle == .emphasized)
+            textField?.attributedStringValue = Self.attributedText(text, emphasized: emphasized)
         }
     }
 
     private func updateSubtitleColor() {
         subtitleLabel.textColor = backgroundStyle == .emphasized ? Self.emphasizedSubtitleColor : Self.subtitleColor
+    }
+
+    private func updateSourceIconTint() {
+        guard isFallbackIcon else { return }
+        sourceIconView.contentTintColor = backgroundStyle == .emphasized ? Self.emphasizedSubtitleColor : Self.subtitleColor
     }
 
     @available(*, unavailable)
@@ -250,6 +300,7 @@ final class PanelController: NSObject {
 
     private let store: ClipStore
     private let thumbnails: ThumbnailCache
+    private let appIcons = AppIconCache()
     private let onPaste: (ClipContent) -> Void
     private let panel: ClipPanel
     private let listCard = NSGlassEffectView()
@@ -327,6 +378,7 @@ final class PanelController: NSObject {
         panel.orderOut(nil)
         thumbnails.reset()
         store.clearThumbnails()
+        appIcons.clear()
         // Drop cached rows and preview text; the next show reads fresh data anyway.
         rowCount = 0
         pages = [:]
@@ -467,7 +519,7 @@ final class PanelController: NSObject {
         panel.contentView?.layoutSubtreeIfNeeded()
     }
 
-    /// Shows the preview card beside the row for truncated text or an image.
+    /// Shows the preview card beside the row for an image, hex color, or truncated text.
     private func updatePreview() {
         isPreviewSuppressedByScroll = false
         let row = tableView.selectedRow
@@ -478,14 +530,19 @@ final class PanelController: NSObject {
                   let image = loaded
             else { hidePreview(); return }
             height = previewCard.showImage(image.image, size: image.size, byteCount: image.byteCount,
-                                           usedAt: image.usedAt, maxHeight: Self.maxPreviewHeight)
+                                           usedAt: image.usedAt, sourceApp: clip.sourceApp,
+                                           maxHeight: Self.maxPreviewHeight)
+        } else if let color = hexColor(for: clip) {
+            height = previewCard.showColor(color, rawText: clip.preview, usedAt: clip.usedAt,
+                                           sourceApp: clip.sourceApp)
         } else {
             guard isTruncated(clip, row: row),
                   let loaded = logged("Load preview", { try store.excerpt(of: clip.id, limit: PreviewCard.characterLimit) }),
                   let excerpt = loaded
             else { hidePreview(); return }
             height = previewCard.show(excerpt.text, length: excerpt.length, usedAt: excerpt.usedAt,
-                                      matching: query, maxHeight: Self.maxPreviewHeight)
+                                      sourceApp: clip.sourceApp, matching: query,
+                                      maxHeight: Self.maxPreviewHeight)
         }
         let frame = previewFrame(forRow: row, height: height)
         if frame == nil {
@@ -568,16 +625,25 @@ final class PanelController: NSObject {
         return (text, clip.isAbridged || attributed.size().width > width)
     }
 
+    private func hexColor(for clip: Clip) -> HexColor? {
+        guard clip.image == nil, !clip.isAbridged else { return nil }
+        return HexColor(parsing: clip.preview)
+    }
+
     /// Width the row's text label gets.
     private func textWidth(for clip: Clip, row: Int) -> CGFloat {
         var width = tableView.frameOfCell(atColumn: 0, row: row).width - ClipCellView.textPadding
+        width -= ClipCellView.sourceIconSize.width + ClipCellView.spacing
+        if hexColor(for: clip) != nil {
+            width -= ClipCellView.colorSwatchSize + ClipCellView.spacing
+        }
         if clip.image != nil || (clip.link.map(thumbnails.hasImage(for:)) ?? false) {
             width -= ThumbnailCache.size.width + ClipCellView.spacing
         }
         if let accessory = accessory(for: row) {
             width -= ClipCellView.accessoryWidth(accessory)
         }
-        return width
+        return max(0, width)
     }
 
     /// Trailing text of a row. History: the ⌘1–⌘9 hint while ⌘ is held; the hints mirror
@@ -602,7 +668,8 @@ final class PanelController: NSObject {
         let visible = tableView.rows(in: tableView.visibleRect)
         tableView.reloadData(forRowIndexes: IndexSet(integersIn: visible.lowerBound..<visible.upperBound), columnIndexes: IndexSet(integer: 0))
         let selected = tableView.selectedRow
-        if selected >= 0, selected < 9, let clip = clip(at: selected), clip.image == nil {
+        if selected >= 0, selected < 9, let clip = clip(at: selected),
+           clip.image == nil, hexColor(for: clip) == nil {
             let shouldShow = isTruncated(clip, row: selected)
             if shouldShow != (previewFrame != nil || isPreviewSuppressedByScroll) {
                 shouldShow ? updatePreview() : hidePreview()
@@ -733,7 +800,8 @@ final class PanelController: NSObject {
         tableView.reloadData(forRowIndexes: rows, columnIndexes: IndexSet(integer: 0))
         updateCardFrame()
         let selected = tableView.selectedRow
-        if rows.contains(selected), let clip = clip(at: selected), clip.image == nil {
+        if rows.contains(selected), let clip = clip(at: selected),
+           clip.image == nil, hexColor(for: clip) == nil {
             let shouldShow = isTruncated(clip, row: selected)
             if shouldShow != (previewFrame != nil || isPreviewSuppressedByScroll) {
                 shouldShow ? updatePreview() : hidePreview()
@@ -940,6 +1008,8 @@ extension PanelController: NSTableViewDataSource, NSTableViewDelegate {
     func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
         let cell = tableView.makeView(withIdentifier: ClipCellView.identifier, owner: nil) as? ClipCellView ?? ClipCellView()
         let clip = clip(at: row)
+        let sourceIcon = clip?.sourceBundleID.flatMap(appIcons.icon(forBundleID:))
+        let color = clip.flatMap(hexColor(for:))
         let thumbnail: NSImage? = clip.flatMap { clip in
             clip.image.map { store.thumbnail(digest: $0, size: ThumbnailCache.size) }
                 ?? clip.link.flatMap(thumbnails.image(for:))
@@ -947,6 +1017,8 @@ extension PanelController: NSTableViewDataSource, NSTableViewDelegate {
         cell.configure(
             text: clip.map { display($0, row: row).text } ?? RowText(string: ""),
             subtitle: list == .history ? clip?.usedAt.formatted(.relative(presentation: .named)) : nil,
+            sourceIcon: sourceIcon,
+            color: color,
             thumbnail: thumbnail,
             accessory: accessory(for: row)
         )

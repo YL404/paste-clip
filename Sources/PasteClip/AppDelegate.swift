@@ -35,8 +35,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         self.store = store
         logged("Purge trash") { try store.purgeExpiredTrash() }
         let monitor = PasteboardMonitor(
-            onText: { text in logged("Record clip") { try store.record(text) } },
-            onImage: { [weak self] data in self?.recordImage(data) },
+            onText: { text, source in logged("Record clip") { try store.record(text, source: source) } },
+            onImage: { [weak self] data, source in self?.recordImage(data, source: source) },
             onAccessDenied: { [weak self] in self?.updateStatusIcon() }
         )
         monitor.start()
@@ -62,7 +62,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         updateStatusIcon()
     }
 
-    private func recordImage(_ data: Data) {
+    private func recordImage(_ data: Data, source: ClipSource?) {
         let copiedAt = Date()
         let thumbSize = ThumbnailCache.size
         let previous = imageRecordTask
@@ -72,7 +72,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let thumbnail = ClipImage.thumbnailPNG(from: image.png, size: thumbSize)
             await MainActor.run { [weak self] in
                 guard let self, let store = self.store else { return }
-                logged("Record image") { try store.record(image, thumbnail: thumbnail, thumbnailSize: thumbSize, usedAt: copiedAt) }
+                logged("Record image") {
+                    try store.record(image, thumbnail: thumbnail, thumbnailSize: thumbSize,
+                                     source: source, usedAt: copiedAt)
+                }
                 self.panel?.reloadIfVisible()
             }
         }

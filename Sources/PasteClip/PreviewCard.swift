@@ -1,5 +1,83 @@
 import AppKit
 
+/// Subtle light/dark checkerboard drawn behind transparent images and translucent color swatches.
+final class CheckerboardView: NSView {
+    var tileSize: CGFloat = 6 {
+        didSet { needsDisplay = true }
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        let primary = isDark ? NSColor.white.withAlphaComponent(0.05) : NSColor.black.withAlphaComponent(0.03)
+        let secondary = isDark ? NSColor.white.withAlphaComponent(0.12) : NSColor.black.withAlphaComponent(0.09)
+        primary.setFill()
+        dirtyRect.fill()
+
+        let step = max(tileSize, 2)
+        let startCol = Int(floor(dirtyRect.minX / step))
+        let endCol = Int(ceil(dirtyRect.maxX / step))
+        let startRow = Int(floor(dirtyRect.minY / step))
+        let endRow = Int(ceil(dirtyRect.maxY / step))
+        secondary.setFill()
+        for row in startRow..<endRow {
+            for col in startCol..<endCol where (row + col).isMultiple(of: 2) {
+                NSRect(x: CGFloat(col) * step, y: CGFloat(row) * step, width: step, height: step).fill()
+            }
+        }
+    }
+}
+
+/// Rounded swatch showing a `HexColor`, with a checkerboard backing when translucent.
+final class ColorSwatchView: NSView {
+    var color: HexColor? {
+        didSet { needsDisplay = true }
+    }
+    var cornerRadius: CGFloat = 5 {
+        didSet { needsDisplay = true }
+    }
+    var tileSize: CGFloat = 4 {
+        didSet { needsDisplay = true }
+    }
+    var isEmphasized = false {
+        didSet { needsDisplay = true }
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        guard let color else { return }
+        let path = NSBezierPath(roundedRect: bounds, xRadius: cornerRadius, yRadius: cornerRadius)
+        NSGraphicsContext.saveGraphicsState()
+        path.addClip()
+        if color.a < 255 {
+            let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            let primary = isDark ? NSColor.white.withAlphaComponent(0.06) : NSColor.black.withAlphaComponent(0.04)
+            let secondary = isDark ? NSColor.white.withAlphaComponent(0.16) : NSColor.black.withAlphaComponent(0.12)
+            primary.setFill()
+            bounds.fill()
+            let step = max(tileSize, 2)
+            let cols = Int(ceil(bounds.width / step))
+            let rows = Int(ceil(bounds.height / step))
+            secondary.setFill()
+            for row in 0..<rows {
+                for col in 0..<cols where (row + col).isMultiple(of: 2) {
+                    NSRect(x: CGFloat(col) * step, y: CGFloat(row) * step, width: step, height: step).fill()
+                }
+            }
+        }
+        NSColor(srgbRed: color.red, green: color.green, blue: color.blue, alpha: color.alpha).setFill()
+        bounds.fill()
+        NSGraphicsContext.restoreGraphicsState()
+
+        let strokeRect = bounds.insetBy(dx: 0.5, dy: 0.5)
+        let strokePath = NSBezierPath(roundedRect: strokeRect,
+                                      xRadius: max(cornerRadius - 0.5, 0),
+                                      yRadius: max(cornerRadius - 0.5, 0))
+        strokePath.lineWidth = 1
+        let border = isEmphasized ? NSColor.white.withAlphaComponent(0.45) : NSColor.labelColor.withAlphaComponent(0.18)
+        border.setStroke()
+        strokePath.stroke()
+    }
+}
+
 /// Text view that hands keyboard focus back once a click or drag selection ends,
 /// so typing keeps going to the search field.
 private final class PreviewTextView: NSTextView {
@@ -12,19 +90,29 @@ private final class PreviewTextView: NSTextView {
     }
 }
 
-/// Glass card that shows the full text of the selected clip, up to `characterLimit` characters.
+/// Glass card that shows the full text, image, or color swatch of the selected clip.
 final class PreviewCard: NSGlassEffectView {
     static let width: CGFloat = 360
     static let characterLimit = 20_000
     private static let font = NSFont.systemFont(ofSize: NSFont.systemFontSize)
+    private static let codeFont = NSFont.monospacedSystemFont(ofSize: NSFont.systemFontSize - 1, weight: .regular)
     private static let textInset = NSSize(width: 12, height: 10)
     private static let footerHeight: CGFloat = 28
     private static let imageInset: CGFloat = 12
+    private static let colorSwatchHeight: CGFloat = 108
+    private static let colorCardHeight: CGFloat = 202
     private static let matchColor = NSColor.systemYellow.withAlphaComponent(0.4)
 
     private let textView = PreviewTextView()
     private let footer = NSTextField(labelWithString: "")
+    private let imageBackdrop = CheckerboardView()
     private let imageView = NSImageView()
+    private let imageWidthConstraint: NSLayoutConstraint
+    private let imageHeightConstraint: NSLayoutConstraint
+    private let colorContainer = NSView()
+    private let colorSwatch = ColorSwatchView()
+    private let colorHexLabel = NSTextField(labelWithString: "")
+    private let colorRGBLabel = NSTextField(labelWithString: "")
     private let textScroll = NSScrollView()
 
     var onMouseUp: (() -> Void)? {
@@ -33,6 +121,8 @@ final class PreviewCard: NSGlassEffectView {
     }
 
     init() {
+        imageWidthConstraint = imageBackdrop.widthAnchor.constraint(equalToConstant: 0)
+        imageHeightConstraint = imageBackdrop.heightAnchor.constraint(equalToConstant: 0)
         super.init(frame: .zero)
         cornerRadius = 16
 
@@ -54,14 +144,40 @@ final class PreviewCard: NSGlassEffectView {
         footer.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
         footer.lineBreakMode = .byTruncatingTail
 
-        imageView.imageScaling = .scaleProportionallyUpOrDown
-        imageView.wantsLayer = true
-        imageView.layer?.cornerRadius = 8
-        imageView.layer?.masksToBounds = true
-        imageView.isHidden = true
+        imageBackdrop.tileSize = 6
+        imageBackdrop.wantsLayer = true
+        imageBackdrop.layer?.cornerRadius = 8
+        imageBackdrop.layer?.masksToBounds = true
+        imageBackdrop.isHidden = true
+
+        imageView.imageScaling = .scaleAxesIndependently
+        imageView.translatesAutoresizingMaskIntoConstraints = false
+        imageBackdrop.addSubview(imageView)
+
+        colorSwatch.cornerRadius = 10
+        colorSwatch.tileSize = 8
+
+        colorHexLabel.font = .monospacedSystemFont(ofSize: 15, weight: .semibold)
+        colorHexLabel.textColor = .labelColor
+        colorHexLabel.lineBreakMode = .byTruncatingTail
+
+        colorRGBLabel.font = .monospacedDigitSystemFont(ofSize: NSFont.smallSystemFontSize, weight: .regular)
+        colorRGBLabel.textColor = .secondaryLabelColor
+        colorRGBLabel.lineBreakMode = .byTruncatingTail
+
+        let colorLabels = NSStackView(views: [colorHexLabel, colorRGBLabel])
+        colorLabels.orientation = .vertical
+        colorLabels.alignment = .leading
+        colorLabels.spacing = 2
+
+        colorContainer.isHidden = true
+        for view in [colorSwatch, colorLabels] as [NSView] {
+            view.translatesAutoresizingMaskIntoConstraints = false
+            colorContainer.addSubview(view)
+        }
 
         let content = NSView()
-        for view in [textScroll, imageView, footer] as [NSView] {
+        for view in [textScroll, imageBackdrop, colorContainer, footer] as [NSView] {
             view.translatesAutoresizingMaskIntoConstraints = false
             content.addSubview(view)
         }
@@ -70,10 +186,28 @@ final class PreviewCard: NSGlassEffectView {
             textScroll.leadingAnchor.constraint(equalTo: content.leadingAnchor),
             textScroll.trailingAnchor.constraint(equalTo: content.trailingAnchor),
             textScroll.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -Self.footerHeight),
-            imageView.topAnchor.constraint(equalTo: content.topAnchor, constant: Self.imageInset),
-            imageView.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: Self.imageInset),
-            imageView.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -Self.imageInset),
-            imageView.bottomAnchor.constraint(lessThanOrEqualTo: content.bottomAnchor, constant: -Self.footerHeight - Self.imageInset),
+
+            imageBackdrop.topAnchor.constraint(equalTo: content.topAnchor, constant: Self.imageInset),
+            imageBackdrop.centerXAnchor.constraint(equalTo: content.centerXAnchor),
+            imageWidthConstraint,
+            imageHeightConstraint,
+            imageView.topAnchor.constraint(equalTo: imageBackdrop.topAnchor),
+            imageView.bottomAnchor.constraint(equalTo: imageBackdrop.bottomAnchor),
+            imageView.leadingAnchor.constraint(equalTo: imageBackdrop.leadingAnchor),
+            imageView.trailingAnchor.constraint(equalTo: imageBackdrop.trailingAnchor),
+
+            colorContainer.topAnchor.constraint(equalTo: content.topAnchor),
+            colorContainer.leadingAnchor.constraint(equalTo: content.leadingAnchor),
+            colorContainer.trailingAnchor.constraint(equalTo: content.trailingAnchor),
+            colorContainer.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -Self.footerHeight),
+            colorSwatch.topAnchor.constraint(equalTo: colorContainer.topAnchor, constant: Self.imageInset),
+            colorSwatch.leadingAnchor.constraint(equalTo: colorContainer.leadingAnchor, constant: Self.imageInset),
+            colorSwatch.trailingAnchor.constraint(equalTo: colorContainer.trailingAnchor, constant: -Self.imageInset),
+            colorSwatch.heightAnchor.constraint(equalToConstant: Self.colorSwatchHeight),
+            colorLabels.topAnchor.constraint(equalTo: colorSwatch.bottomAnchor, constant: 10),
+            colorLabels.leadingAnchor.constraint(equalTo: colorContainer.leadingAnchor, constant: 16),
+            colorLabels.trailingAnchor.constraint(lessThanOrEqualTo: colorContainer.trailingAnchor, constant: -16),
+
             footer.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 16),
             footer.trailingAnchor.constraint(lessThanOrEqualTo: content.trailingAnchor, constant: -16),
             footer.centerYAnchor.constraint(equalTo: content.bottomAnchor, constant: -Self.footerHeight / 2),
@@ -86,12 +220,17 @@ final class PreviewCard: NSGlassEffectView {
 
     /// Shows `text`, whose full length is `length` characters, and returns the card height
     /// that fits it, capped at `maxHeight`.
-    func show(_ text: String, length: Int, usedAt: Date, matching term: String, maxHeight: CGFloat) -> CGFloat {
+    func show(_ text: String, length: Int, usedAt: Date, sourceApp: String?,
+              matching term: String, maxHeight: CGFloat) -> CGFloat {
         textScroll.isHidden = false
-        imageView.isHidden = true
+        imageBackdrop.isHidden = true
         imageView.image = nil
+        colorContainer.isHidden = true
+        colorSwatch.color = nil
+
+        let font = ClipFormat.isCodeLike(text) ? Self.codeFont : Self.font
         let attributed = NSMutableAttributedString(string: text, attributes: [
-            .font: Self.font, .foregroundColor: NSColor.labelColor,
+            .font: font, .foregroundColor: NSColor.labelColor,
         ])
         let trimmed = term.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmed.isEmpty {
@@ -106,44 +245,84 @@ final class PreviewCard: NSGlassEffectView {
         let size = length > Self.characterLimit
             ? "共 \(length.formatted()) 字，仅显示前 \(Self.characterLimit.formatted()) 字"
             : "共 \(length.formatted()) 字"
-        // Relative ("3分钟前", "昨天") keeps the line short enough for the card width.
-        footer.stringValue = "复制于 \(usedAt.formatted(.relative(presentation: .named))) · \(size)"
+        footer.stringValue = Self.footerText(sourceApp: sourceApp, usedAt: usedAt, details: [size])
 
         let padding = textView.textContainer?.lineFragmentPadding ?? 0
         let textWidth = Self.width - 2 * (Self.textInset.width + padding)
         let textHeight = (text as NSString).boundingRect(
             with: NSSize(width: textWidth, height: .greatestFiniteMagnitude),
             options: [.usesLineFragmentOrigin, .usesFontLeading],
-            attributes: [.font: Self.font]
+            attributes: [.font: font]
         ).height
         return min(maxHeight, textHeight.rounded(.up) + 2 * Self.textInset.height + 4 + Self.footerHeight)
     }
 
-    /// Shows the image itself, and returns the card height that fits it, capped at `maxHeight`.
-    func showImage(_ image: NSImage, size: CGSize, byteCount: Int, usedAt: Date, maxHeight: CGFloat) -> CGFloat {
+    /// Shows the image over a fitted checkerboard backdrop, and returns the card height capped at `maxHeight`.
+    func showImage(_ image: NSImage, size: CGSize, byteCount: Int, usedAt: Date,
+                   sourceApp: String?, maxHeight: CGFloat) -> CGFloat {
         textScroll.isHidden = true
-        imageView.isHidden = false
+        colorContainer.isHidden = true
+        colorSwatch.color = nil
+        imageBackdrop.isHidden = false
         imageView.image = image
+
         let sizeText = "\(Int(size.width))×\(Int(size.height))"
         let bytes = byteCount.formatted(.byteCount(style: .file, allowedUnits: [.kb, .mb], spellsOutZero: false))
-        footer.stringValue = "复制于 \(usedAt.formatted(.relative(presentation: .named))) · \(sizeText) · \(bytes)"
-        let width = Self.width - 2 * Self.imageInset
-        let height = min(maxHeight - Self.footerHeight - 2 * Self.imageInset,
-                         size.height * min(1, width / max(size.width, 1)))
-        return height + 2 * Self.imageInset + Self.footerHeight
+        footer.stringValue = Self.footerText(sourceApp: sourceApp, usedAt: usedAt, details: [sizeText, bytes])
+
+        let maxWidth = Self.width - 2 * Self.imageInset
+        let maxImageHeight = maxHeight - Self.footerHeight - 2 * Self.imageInset
+        let sourceWidth = max(size.width, 1)
+        let sourceHeight = max(size.height, 1)
+        let scale = min(1, maxWidth / sourceWidth, maxImageHeight / sourceHeight)
+        let fittedWidth = max(1, (sourceWidth * scale).rounded())
+        let fittedHeight = max(1, (sourceHeight * scale).rounded())
+        imageWidthConstraint.constant = fittedWidth
+        imageHeightConstraint.constant = fittedHeight
+        return fittedHeight + 2 * Self.imageInset + Self.footerHeight
+    }
+
+    /// Shows a large color block and RGB readout for a hex color clip.
+    func showColor(_ color: HexColor, rawText: String, usedAt: Date, sourceApp: String?) -> CGFloat {
+        textScroll.isHidden = true
+        imageBackdrop.isHidden = true
+        imageView.image = nil
+        colorContainer.isHidden = false
+        colorSwatch.color = color
+        let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+        colorHexLabel.stringValue = trimmed
+        let detail = color.canonicalHex.caseInsensitiveCompare(trimmed) == .orderedSame
+            ? color.rgbDescription
+            : "\(color.canonicalHex) · \(color.rgbDescription)"
+        colorRGBLabel.stringValue = detail
+        footer.stringValue = Self.footerText(sourceApp: sourceApp, usedAt: usedAt, details: [])
+        return Self.colorCardHeight
     }
 
     /// Releases the shown content.
     func clear() {
         textView.textStorage?.setAttributedString(NSAttributedString())
         imageView.image = nil
-        imageView.isHidden = true
+        imageBackdrop.isHidden = true
+        colorSwatch.color = nil
+        colorContainer.isHidden = true
     }
 
     /// Copies the selected preview text. Returns false when nothing is selected.
     func copySelection() -> Bool {
-        guard !isHidden, textView.selectedRange().length > 0 else { return false }
+        guard !isHidden, !textScroll.isHidden, textView.selectedRange().length > 0 else { return false }
         textView.copy(nil)
         return true
+    }
+
+    private static func footerText(sourceApp: String?, usedAt: Date, details: [String]) -> String {
+        var parts: [String] = []
+        if let sourceApp, !sourceApp.isEmpty {
+            parts.append("来自 \(sourceApp)")
+        }
+        // Relative ("3分钟前", "昨天") keeps the line short enough for the card width.
+        parts.append("复制于 \(usedAt.formatted(.relative(presentation: .named)))")
+        parts.append(contentsOf: details)
+        return parts.joined(separator: " · ")
     }
 }
