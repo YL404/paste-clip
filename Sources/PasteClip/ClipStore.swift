@@ -14,6 +14,7 @@ struct Clip: Equatable {
     let id: Int64
     let preview: String
     let link: URL?
+    var linkTitle: String?
     /// The one-line preview leaves out text: line breaks or anything past the preview length.
     let isAbridged: Bool
     /// nil for a text clip; the SHA256 of the stored PNG for an image clip.
@@ -52,6 +53,7 @@ struct SQLiteError: Error, CustomStringConvertible {
 /// on the main actor and feed `NSTableView` paging directly.
 final class ClipStore {
     static let trashRetention: TimeInterval = 30 * 24 * 60 * 60
+    private static let schemaVersion = 2
     private static let previewLength = 200
     /// Characters kept before a search match in a row excerpt, and the excerpt's total length.
     private static let matchLead = 12
@@ -82,6 +84,7 @@ final class ClipStore {
                 hash BLOB NOT NULL,
                 preview TEXT NOT NULL,
                 link TEXT,
+                link_title TEXT,
                 kind INTEGER NOT NULL DEFAULT 0,
                 image BLOB,
                 image_width INTEGER,
@@ -98,23 +101,21 @@ final class ClipStore {
             CREATE INDEX IF NOT EXISTS clips_trash ON clips(deleted_at) WHERE deleted_at IS NOT NULL;
             DROP INDEX IF EXISTS clips_history_hash;
             CREATE UNIQUE INDEX clips_history_hash ON clips(kind, hash) WHERE deleted_at IS NULL;
-            CREATE VIRTUAL TABLE IF NOT EXISTS clips_fts
-                USING fts5(text, content = 'clips', content_rowid = 'id', tokenize = 'trigram');
-            """)
-        // The FTS table is created before the triggers, so existing text clips need indexing.
-        // Dropping and recreating the triggers first keeps a legacy pair from deleting rows
-        // that the rebuild has just indexed.
-        try exec("""
             DROP TRIGGER IF EXISTS clips_after_insert;
             DROP TRIGGER IF EXISTS clips_after_delete;
+            DROP TRIGGER IF EXISTS clips_after_update;
             """)
         try rebuildFTSIfNeeded()
         try exec("""
             CREATE TRIGGER IF NOT EXISTS clips_after_insert AFTER INSERT ON clips BEGIN
-                INSERT INTO clips_fts(rowid, text) VALUES (new.id, new.text);
+                INSERT INTO clips_fts(rowid, text, link_title) VALUES (new.id, new.text, new.link_title);
             END;
             CREATE TRIGGER IF NOT EXISTS clips_after_delete AFTER DELETE ON clips BEGIN
-                INSERT INTO clips_fts(clips_fts, rowid, text) VALUES ('delete', old.id, old.text);
+                INSERT INTO clips_fts(clips_fts, rowid, text, link_title) VALUES ('delete', old.id, old.text, old.link_title);
+            END;
+            CREATE TRIGGER IF NOT EXISTS clips_after_update AFTER UPDATE OF text, link_title ON clips BEGIN
+                INSERT INTO clips_fts(clips_fts, rowid, text, link_title) VALUES ('delete', old.id, old.text, old.link_title);
+                INSERT INTO clips_fts(rowid, text, link_title) VALUES (new.id, new.text, new.link_title);
             END;
             """)
         try pruneImageFiles()
@@ -127,6 +128,7 @@ final class ClipStore {
             if let name = Self.string(statement, 1) { columns.insert(name) }
         })
         for (name, type) in [
+            ("link_title", "TEXT"),
             ("kind", "INTEGER NOT NULL DEFAULT 0"),
             ("image", "BLOB"), ("image_width", "INTEGER"), ("image_height", "INTEGER"),
             ("source_bundle_id", "TEXT"), ("source_app", "TEXT"),
@@ -135,23 +137,29 @@ final class ClipStore {
         }
     }
 
-    /// An FTS table created by an older build may miss text or image rows. `rebuild` reads
-    /// the content table directly, so it only needs to run once per schema version.
+    /// Rebuilds the FTS table when its schema version advances or an existing database is unindexed.
     private func rebuildFTSIfNeeded() throws {
         var version = 0
         try run("PRAGMA user_version", [], row: { version = Int(sqlite3_column_int64($0, 0)) })
+        if version < Self.schemaVersion {
+            try exec("DROP TABLE IF EXISTS clips_fts")
+        }
+        try exec("""
+            CREATE VIRTUAL TABLE IF NOT EXISTS clips_fts
+                USING fts5(text, link_title, content = 'clips', content_rowid = 'id', tokenize = 'trigram');
+            """)
         var terms = 0
         try run("SELECT count(*) FROM clips_fts_idx", [], row: { terms = Int(sqlite3_column_int64($0, 0)) })
         var indexable = 0
-        try run("SELECT count(*) FROM clips WHERE length(text) >= 3", [], row: { indexable = Int(sqlite3_column_int64($0, 0)) })
+        try run("SELECT count(*) FROM clips WHERE length(text) >= 3 OR length(link_title) >= 3", [], row: { indexable = Int(sqlite3_column_int64($0, 0)) })
         // A database with only short texts also has an empty trigram index, so only
         // rebuild when there is something to index.
-        if indexable > 0 && (terms == 0 || version < 1) {
+        if indexable > 0 && (terms == 0 || version < Self.schemaVersion) {
             try exec("INSERT INTO clips_fts(clips_fts) VALUES ('rebuild')")
             sqlite3_db_release_memory(db)
         }
-        if version < 1 {
-            try exec("PRAGMA user_version = 1")
+        if version < Self.schemaVersion {
+            try exec("PRAGMA user_version = \(Self.schemaVersion)")
         }
     }
 
@@ -159,26 +167,41 @@ final class ClipStore {
 
     /// Adds `text` to the top of the history. Text already in the history moves to the top instead.
     /// `usedAt` lets imports keep their original order; an existing clip never moves back in time.
-    func record(_ text: String, source: ClipSource? = nil, usedAt: Date = Date()) throws {
+    func record(_ text: String, linkTitle: String? = nil, source: ClipSource? = nil, usedAt: Date = Date()) throws {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         let preview = trimmed.prefix(Self.previewLength * 4)
             .split(whereSeparator: \.isWhitespace)
             .joined(separator: " ")
             .prefix(Self.previewLength)
+        let link = Link.webURL(in: trimmed)
+        let cleanedTitle = link.flatMap { url in
+            linkTitle.flatMap(Link.cleanTitle).flatMap { $0 == url.absoluteString ? nil : $0 }
+        }
         try run("""
-            INSERT INTO clips (text, hash, preview, link, source_bundle_id, source_app, used_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO clips (text, hash, preview, link, link_title, source_bundle_id, source_app, used_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT (kind, hash) WHERE deleted_at IS NULL DO UPDATE SET
                 used_at = max(used_at, excluded.used_at),
+                link_title = COALESCE(excluded.link_title, clips.link_title),
                 source_bundle_id = COALESCE(excluded.source_bundle_id, clips.source_bundle_id),
                 source_app = COALESCE(excluded.source_app, clips.source_app)
             """,
             .text(text), .blob(Data(SHA256.hash(data: Data(text.utf8)))), .text(String(preview)),
-            Link.webURL(in: trimmed).map { .text($0.absoluteString) } ?? .null,
+            link.map { .text($0.absoluteString) } ?? .null,
+            cleanedTitle.map { .text($0) } ?? .null,
             source.map { .text($0.bundleID) } ?? .null,
             source.map { .text($0.name) } ?? .null,
             .real(usedAt.timeIntervalSince1970))
+    }
+
+    /// Saves a fetched page title for rows matching `link` that do not yet have one.
+    func updateLinkTitle(_ title: String, for link: URL) throws {
+        guard let cleaned = Link.cleanTitle(title), cleaned != link.absoluteString else { return }
+        try run(
+            "UPDATE clips SET link_title = ? WHERE link = ? AND (link_title IS NULL OR link_title = '')",
+            .text(cleaned), .text(link.absoluteString)
+        )
     }
 
     /// Adds a copied image to the top of the history. The original PNG is written once and
@@ -293,7 +316,7 @@ final class ClipStore {
             SELECT c.id, c.preview, c.link, c.kind = 0 AND trim(c.text, char(32, 9, 10, 13)) <> c.preview,
                 c.image, c.image_width, c.image_height, c.used_at, c.deleted_at, p.position,
                 CASE WHEN p.position > 0 THEN substr(c.text, max(1, p.position - \(Self.matchLead)), \(Self.excerptLength)) END,
-                c.source_bundle_id, c.source_app
+                c.source_bundle_id, c.source_app, c.link_title
             FROM (
                 SELECT id, \(order) AS sort, \(position) AS position FROM clips
                 WHERE \(filter) ORDER BY \(order) DESC LIMIT ? OFFSET ?
@@ -311,6 +334,7 @@ final class ClipStore {
                 id: sqlite3_column_int64(statement, 0),
                 preview: Self.string(statement, 1) ?? "",
                 link: Self.string(statement, 2).flatMap(URL.init(string:)),
+                linkTitle: Self.string(statement, 13),
                 isAbridged: sqlite3_column_int(statement, 3) != 0,
                 image: Self.blob(statement, 4),
                 imageSize: Self.imageSize(statement, 5, 6),
@@ -382,7 +406,8 @@ final class ClipStore {
             .replacingOccurrences(of: "\\", with: "\\\\")
             .replacingOccurrences(of: "%", with: "\\%")
             .replacingOccurrences(of: "_", with: "\\_")
-        return ("\(listFilter) AND text LIKE ? ESCAPE '\\'", [.text("%\(escaped)%")])
+        let pattern = Value.text("%\(escaped)%")
+        return ("\(listFilter) AND (text LIKE ? ESCAPE '\\' OR link_title LIKE ? ESCAPE '\\')", [pattern, pattern])
     }
 
     // MARK: - SQLite helpers

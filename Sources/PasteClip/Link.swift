@@ -37,14 +37,35 @@ nonisolated enum Link {
         return candidate
     }
 
+    struct Metadata: Equatable, Sendable {
+        var title: String?
+        var imageURL: URL?
+    }
+
     static func youTubeThumbnailURL(videoID: String) -> URL? {
         // mqdefault is 320×180 (16:9) and exists for every video.
         URL(string: "https://i.ytimg.com/vi/\(videoID)/mqdefault.jpg")
     }
 
-    /// Finds the Open Graph or Twitter card image declared in the page's `<meta>` tags.
-    static func previewImageURL(inHTML html: String, baseURL: URL) -> URL? {
-        let priority = ["og:image:secure_url", "og:image", "og:image:url", "twitter:image", "twitter:image:src"]
+    static func youTubeOEmbedURL(videoID: String) -> URL? {
+        URL(string: "https://www.youtube.com/oembed?url=https://www.youtube.com/watch?v=\(videoID)&format=json")
+    }
+
+    /// Extracts the video title from a YouTube oEmbed JSON payload.
+    static func youTubeOEmbedTitle(inJSON data: Data) -> String? {
+        struct Payload: Decodable {
+            let title: String?
+        }
+        guard let payload = try? JSONDecoder().decode(Payload.self, from: data),
+              let title = payload.title
+        else { return nil }
+        return cleanTitle(title)
+    }
+
+    /// Extracts the page title and Open Graph / Twitter card image from HTML `<head>`.
+    static func metadata(inHTML html: String, baseURL: URL) -> Metadata {
+        let imagePriority = ["og:image:secure_url", "og:image", "og:image:url", "twitter:image", "twitter:image:src"]
+        let titlePriority = ["og:title", "twitter:title"]
         var found: [String: String] = [:]
         for tag in html.matches(of: /<meta\b[^>]*>/.ignoresCase()) {
             var attributes: [String: String] = [:]
@@ -53,30 +74,72 @@ nonisolated enum Link {
                 attributes[match.output.1.lowercased()] = String(value)
             }
             guard let key = (attributes["property"] ?? attributes["name"])?.lowercased(),
-                  priority.contains(key), found[key] == nil,
+                  (imagePriority.contains(key) || titlePriority.contains(key)),
+                  found[key] == nil,
                   let content = attributes["content"], !content.isEmpty
             else { continue }
             found[key] = content
         }
-        for key in priority {
+
+        var imageURL: URL?
+        for key in imagePriority {
             guard let content = found[key],
                   let url = URL(string: decodeEntities(content).trimmingCharacters(in: .whitespaces), relativeTo: baseURL)?
                       .absoluteURL,
                   let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https"
             else { continue }
-            return url
+            imageURL = url
+            break
         }
-        return nil
+
+        var title: String?
+        for key in titlePriority {
+            if let content = found[key], let cleaned = cleanTitle(decodeEntities(content)) {
+                title = cleaned
+                break
+            }
+        }
+        if title == nil, let match = html.firstMatch(of: /<title\b[^>]*>([\s\S]*?)<\/title>/.ignoresCase()) {
+            title = cleanTitle(decodeEntities(String(match.output.1)))
+        }
+
+        return Metadata(title: title, imageURL: imageURL)
+    }
+
+    /// Finds the Open Graph or Twitter card image declared in the page's `<meta>` tags.
+    static func previewImageURL(inHTML html: String, baseURL: URL) -> URL? {
+        metadata(inHTML: html, baseURL: baseURL).imageURL
+    }
+
+    /// Collapses whitespace and caps length for display and storage.
+    static func cleanTitle(_ raw: String) -> String? {
+        let collapsed = raw.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        guard !collapsed.isEmpty else { return nil }
+        return String(collapsed.prefix(200))
     }
 
     private static func decodeEntities(_ text: String) -> String {
         guard text.contains("&") else { return text }
-        return text
+        var result = text.replacing(/&#(?:[xX]([0-9a-fA-F]+)|(\d+));/) { match in
+            let codePoint: UInt32? = if let hex = match.output.1 {
+                UInt32(hex, radix: 16)
+            } else if let dec = match.output.2 {
+                UInt32(dec, radix: 10)
+            } else {
+                nil
+            }
+            guard let codePoint, let scalar = UnicodeScalar(codePoint) else {
+                return String(match.output.0)
+            }
+            return String(scalar)
+        }
+        result = result
             .replacingOccurrences(of: "&quot;", with: "\"")
-            .replacingOccurrences(of: "&#39;", with: "'")
-            .replacingOccurrences(of: "&#x27;", with: "'")
+            .replacingOccurrences(of: "&apos;", with: "'")
+            .replacingOccurrences(of: "&nbsp;", with: " ")
             .replacingOccurrences(of: "&lt;", with: "<")
             .replacingOccurrences(of: "&gt;", with: ">")
             .replacingOccurrences(of: "&amp;", with: "&")
+        return result
     }
 }

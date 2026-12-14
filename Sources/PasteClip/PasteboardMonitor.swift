@@ -16,14 +16,15 @@ final class PasteboardMonitor {
         NSPasteboard.PasteboardType("com.compuserve.gif"),
     ]
 
+    private static let urlNameType = NSPasteboard.PasteboardType("public.url-name")
     private let pasteboard = NSPasteboard.general
-    private let onText: (String, ClipSource?) -> Void
+    private let onText: (String, String?, ClipSource?) -> Void
     private let onImage: (Data, ClipSource?) -> Void
     private let onAccessDenied: () -> Void
     private var changeCount: Int
     private var timer: Timer?
 
-    init(onText: @escaping (String, ClipSource?) -> Void, onImage: @escaping (Data, ClipSource?) -> Void,
+    init(onText: @escaping (String, String?, ClipSource?) -> Void, onImage: @escaping (Data, ClipSource?) -> Void,
          onAccessDenied: @escaping () -> Void) {
         self.onText = onText
         self.onImage = onImage
@@ -71,7 +72,8 @@ final class PasteboardMonitor {
         // A plain-text flavor takes priority, so copying an image together with its URL
         // still records the text, as before.
         if let text = pasteboard.string(forType: .string) {
-            onText(text, source)
+            let linkTitle = pasteboard.string(forType: Self.urlNameType)
+            onText(text, linkTitle, source)
             return
         }
         for type in Self.imageTypes {

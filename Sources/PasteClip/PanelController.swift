@@ -80,6 +80,7 @@ private final class ClipRowView: NSTableRowView {
 private final class ClipCellView: NSTableCellView {
     static let identifier = NSUserInterfaceItemIdentifier("ClipCell")
     static let font = NSFont.systemFont(ofSize: NSFont.systemFontSize)
+    static let linkTitleFont = NSFont.systemFont(ofSize: 12)
     static let subtitleFont = NSFont.monospacedDigitSystemFont(ofSize: NSFont.smallSystemFontSize, weight: .regular)
     /// Non-vibrant dynamic colors keep unselected rows off Liquid Glass's vibrant compositor,
     /// matching how the dimmed link suffix renders across every row rather than only the selection.
@@ -111,6 +112,7 @@ private final class ClipCellView: NSTableCellView {
     }()
 
     private let sourceIconView = NSImageView()
+    private let linkTitleLabel = NSTextField(labelWithString: "")
     private let subtitleLabel = NSTextField(labelWithString: "")
     private let accessoryLabel = NSTextField(labelWithString: "")
     private let colorSwatchView = ColorSwatchView()
@@ -137,6 +139,14 @@ private final class ClipCellView: NSTableCellView {
         label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         label.setContentHuggingPriority(.defaultLow - 1, for: .horizontal)
 
+        linkTitleLabel.font = Self.linkTitleFont
+        linkTitleLabel.lineBreakMode = .byTruncatingTail
+        linkTitleLabel.cell?.truncatesLastVisibleLine = true
+        linkTitleLabel.maximumNumberOfLines = 1
+        linkTitleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        linkTitleLabel.setContentHuggingPriority(.defaultLow - 1, for: .horizontal)
+        linkTitleLabel.isHidden = true
+
         subtitleLabel.font = Self.subtitleFont
         updateSubtitleColor()
         subtitleLabel.lineBreakMode = .byTruncatingTail
@@ -145,7 +155,7 @@ private final class ClipCellView: NSTableCellView {
         subtitleLabel.setContentHuggingPriority(.defaultLow - 1, for: .horizontal)
         subtitleLabel.isHidden = true
 
-        let textStack = NSStackView(views: [label, subtitleLabel])
+        let textStack = NSStackView(views: [label, linkTitleLabel, subtitleLabel])
         textStack.orientation = .vertical
         textStack.alignment = .leading
         textStack.spacing = Self.subtitleSpacing
@@ -205,14 +215,39 @@ private final class ClipCellView: NSTableCellView {
         return result
     }
 
-    private var text = RowText(string: "")
+    static func attributedLinkTitle(_ text: RowText, emphasized: Bool) -> NSAttributedString {
+        let color: NSColor = emphasized
+            ? NSColor.alternateSelectedControlTextColor.withAlphaComponent(0.75)
+            : .secondaryLabelColor
+        let highlight = emphasized ? emphasizedMatchColor : matchColor
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.lineBreakMode = .byTruncatingTail
+        let result = NSMutableAttributedString(string: text.string, attributes: [
+            .font: linkTitleFont, .foregroundColor: color, .paragraphStyle: paragraph,
+        ])
+        for match in text.matches {
+            result.addAttribute(.backgroundColor, value: highlight, range: match)
+        }
+        return result
+    }
 
-    /// `subtitle` sits below the main text (e.g. relative copy time); `accessory` is short trailing text.
-    func configure(text: RowText, subtitle: String?, sourceIcon: NSImage?,
+    private var text = RowText(string: "")
+    private var linkTitle: RowText?
+
+    /// `linkTitle` sits below a link's URL; `subtitle` sits at the bottom (e.g. relative copy time).
+    func configure(text: RowText, linkTitle: RowText?, subtitle: String?, sourceIcon: NSImage?,
                    color: HexColor?, thumbnail: NSImage?, accessory: String?) {
         self.text = text
+        self.linkTitle = linkTitle
         let emphasized = backgroundStyle == .emphasized
         textField?.attributedStringValue = Self.attributedText(text, emphasized: emphasized)
+        if let linkTitle {
+            linkTitleLabel.attributedStringValue = Self.attributedLinkTitle(linkTitle, emphasized: emphasized)
+            linkTitleLabel.isHidden = false
+        } else {
+            linkTitleLabel.attributedStringValue = NSAttributedString()
+            linkTitleLabel.isHidden = true
+        }
         if let sourceIcon {
             isFallbackIcon = false
             sourceIconView.image = sourceIcon
@@ -237,7 +272,10 @@ private final class ClipCellView: NSTableCellView {
     override func prepareForReuse() {
         super.prepareForReuse()
         text = RowText(string: "")
+        linkTitle = nil
         textField?.attributedStringValue = NSAttributedString()
+        linkTitleLabel.attributedStringValue = NSAttributedString()
+        linkTitleLabel.isHidden = true
         isFallbackIcon = false
         sourceIconView.image = nil
         sourceIconView.contentTintColor = nil
@@ -252,7 +290,7 @@ private final class ClipCellView: NSTableCellView {
         accessoryLabel.isHidden = true
     }
 
-    /// The attributed text, subtitle, fallback icon, and swatch border carry their own colors,
+    /// The attributed text, link title, subtitle, fallback icon, and swatch border carry their own colors,
     /// and accessory sits inside a stack view where labels do not update automatically.
     override var backgroundStyle: NSView.BackgroundStyle {
         didSet {
@@ -262,6 +300,9 @@ private final class ClipCellView: NSTableCellView {
             colorSwatchView.isEmphasized = emphasized
             accessoryLabel.cell?.backgroundStyle = backgroundStyle
             textField?.attributedStringValue = Self.attributedText(text, emphasized: emphasized)
+            if let linkTitle {
+                linkTitleLabel.attributedStringValue = Self.attributedLinkTitle(linkTitle, emphasized: emphasized)
+            }
         }
     }
 
@@ -349,7 +390,7 @@ final class PanelController: NSObject {
         draggedListHeight = saved > 0 ? saved : nil
         super.init()
         configurePanel()
-        thumbnails.onLoad = { [weak self] link in self?.reloadRows(showing: link) }
+        thumbnails.onLoad = { [weak self] link, title in self?.handleLinkMetadata(link, title: title) }
     }
 
     var isVisible: Bool { panel.isVisible }
@@ -713,12 +754,16 @@ final class PanelController: NSObject {
         list == .history ? Self.historyRowHeight : Self.trashRowHeight
     }
 
-    /// Height of a row: rows that show a thumbnail right of the text are taller.
+    /// Height of a row: rows with a thumbnail or a titled link in history use the taller height.
     private func rowHeight(at row: Int) -> CGFloat {
         guard let clip = clip(at: row) else { return baseRowHeight }
         if clip.image != nil { return ClipCellView.imageRowHeight }
-        guard let link = clip.link, thumbnails.hasImage(for: link) else { return baseRowHeight }
-        return ClipCellView.imageRowHeight
+        guard let link = clip.link else { return baseRowHeight }
+        if thumbnails.hasImage(for: link) { return ClipCellView.imageRowHeight }
+        if clip.linkTitle != nil {
+            return list == .history ? ClipCellView.imageRowHeight : Self.historyRowHeight
+        }
+        return baseRowHeight
     }
 
     /// Height of a full compact list, the panel's default size. Thumbnail rows make it show fewer rows.
@@ -783,6 +828,23 @@ final class PanelController: NSObject {
         }
         let index = row % Self.pageSize
         return index < clips.count ? clips[index] : nil
+    }
+
+    private func handleLinkMetadata(_ link: URL, title: String?) {
+        if let title, let cleaned = Link.cleanTitle(title), cleaned != link.absoluteString {
+            logged("Save link title") { try store.updateLinkTitle(cleaned, for: link) }
+            for (page, var clips) in pages {
+                var changed = false
+                for index in clips.indices where clips[index].link == link && clips[index].linkTitle == nil {
+                    clips[index].linkTitle = cleaned
+                    changed = true
+                }
+                if changed {
+                    pages[page] = clips
+                }
+            }
+        }
+        reloadRows(showing: link)
     }
 
     private func reloadRows(showing link: URL) {
@@ -1010,12 +1072,15 @@ extension PanelController: NSTableViewDataSource, NSTableViewDelegate {
         let clip = clip(at: row)
         let sourceIcon = clip?.sourceBundleID.flatMap(appIcons.icon(forBundleID:))
         let color = clip.flatMap(hexColor(for:))
+        let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let linkTitle = clip?.linkTitle.map { RowText(string: $0).highlighting(term) }
         let thumbnail: NSImage? = clip.flatMap { clip in
             clip.image.map { store.thumbnail(digest: $0, size: ThumbnailCache.size) }
-                ?? clip.link.flatMap(thumbnails.image(for:))
+                ?? clip.link.flatMap { thumbnails.image(for: $0, needsTitle: clip.linkTitle == nil) }
         } ?? nil
         cell.configure(
             text: clip.map { display($0, row: row).text } ?? RowText(string: ""),
+            linkTitle: linkTitle,
             subtitle: list == .history ? clip?.usedAt.formatted(.relative(presentation: .named)) : nil,
             sourceIcon: sourceIcon,
             color: color,

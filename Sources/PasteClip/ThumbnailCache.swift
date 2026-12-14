@@ -1,19 +1,21 @@
 import AppKit
 import CryptoKit
 
-/// Link thumbnails, downscaled to the list row size and cached on disk.
-/// Only the few images on screen are kept in memory, and only while the panel is open.
+/// Link thumbnails and page titles. Thumbnails are downscaled to the list row size and cached on disk;
+/// only the few images on screen are kept in memory, and only while the panel is open.
 final class ThumbnailCache {
     static let size = ThumbnailDownloader.size
 
     private let directory: URL
     private let memory = NSCache<NSURL, NSImage>()
     private var tasks: [URL: (id: UUID, task: Task<Void, Never>)] = [:]
-    /// Links without a usable image; retried after the next launch.
-    private var failed: Set<URL> = []
+    /// Links without a usable image or title; retried after the next launch.
+    private var failedImages: Set<URL> = []
+    private var failedTitles: Set<URL> = []
     /// Links whose download hit a network error; retried the next time the panel opens.
-    private var networkFailed: Set<URL> = []
-    var onLoad: ((URL) -> Void)?
+    private var networkFailedImages: Set<URL> = []
+    private var networkFailedTitles: Set<URL> = []
+    var onLoad: ((URL, String?) -> Void)?
 
     init() throws {
         directory = try FileManager.default
@@ -28,18 +30,25 @@ final class ThumbnailCache {
         memory.object(forKey: link as NSURL) != nil || FileManager.default.fileExists(atPath: fileURL(for: link).path)
     }
 
-    /// Returns the cached thumbnail, or nil and starts fetching it. `onLoad` fires when it arrives.
-    func image(for link: URL) -> NSImage? {
+    /// Returns the cached thumbnail, or nil and starts fetching it. When `needsTitle` is true,
+    /// also fetches the page title if not yet attempted. `onLoad` fires when metadata arrives.
+    func image(for link: URL, needsTitle: Bool = false) -> NSImage? {
+        let file = fileURL(for: link)
         if let image = memory.object(forKey: link as NSURL) {
+            if needsTitle {
+                fetch(link, to: file, needsImage: false, needsTitle: true)
+            }
             return image
         }
-        let file = fileURL(for: link)
         if let image = NSImage(contentsOf: file) {
             image.size = Self.size
             memory.setObject(image, forKey: link as NSURL)
+            if needsTitle {
+                fetch(link, to: file, needsImage: false, needsTitle: true)
+            }
             return image
         }
-        fetch(link, to: file)
+        fetch(link, to: file, needsImage: true, needsTitle: needsTitle)
         return nil
     }
 
@@ -49,28 +58,43 @@ final class ThumbnailCache {
             entry.task.cancel()
         }
         tasks = [:]
-        networkFailed = []
+        networkFailedImages = []
+        networkFailedTitles = []
         memory.removeAllObjects()
     }
 
-    private func fetch(_ link: URL, to file: URL) {
-        guard tasks[link] == nil, !failed.contains(link), !networkFailed.contains(link) else { return }
+    private func fetch(_ link: URL, to file: URL, needsImage: Bool, needsTitle: Bool) {
+        let wantImage = needsImage && !failedImages.contains(link) && !networkFailedImages.contains(link)
+        let wantTitle = needsTitle && !failedTitles.contains(link) && !networkFailedTitles.contains(link)
+        guard (wantImage || wantTitle), tasks[link] == nil else { return }
         let id = UUID()
         let task = Task { @concurrent [weak self] in
-            let result = await ThumbnailDownloader.download(link, to: file)
-            await self?.finish(link, id: id, result: result)
+            let result = await ThumbnailDownloader.download(link, to: file, needsImage: wantImage, needsTitle: wantTitle)
+            await self?.finish(link, id: id, wantedImage: wantImage, wantedTitle: wantTitle, result: result)
         }
         tasks[link] = (id, task)
     }
 
-    private func finish(_ link: URL, id: UUID, result: ThumbnailDownloader.Result) {
+    private func finish(_ link: URL, id: UUID, wantedImage: Bool, wantedTitle: Bool, result: ThumbnailDownloader.Result) {
         guard tasks[link]?.id == id else { return }
         tasks[link] = nil
-        switch result {
-        case .saved: onLoad?(link)
-        case .failed: failed.insert(link)
-        case .networkError: networkFailed.insert(link)
-        case .cancelled: break
+        guard !result.cancelled else { return }
+        if wantedImage && !result.savedImage {
+            if result.imageNetworkError {
+                networkFailedImages.insert(link)
+            } else {
+                failedImages.insert(link)
+            }
+        }
+        if wantedTitle && result.title == nil {
+            if result.titleNetworkError {
+                networkFailedTitles.insert(link)
+            } else {
+                failedTitles.insert(link)
+            }
+        }
+        if result.savedImage || result.title != nil {
+            onLoad?(link, result.title)
         }
     }
 
@@ -82,12 +106,16 @@ final class ThumbnailCache {
     }
 }
 
-/// Network and image work for thumbnails. Runs off the main actor.
+/// Network and image work for link thumbnails and titles. Runs off the main actor.
 nonisolated enum ThumbnailDownloader {
     static let size = CGSize(width: 96, height: 54)
 
-    enum Result {
-        case saved, failed, networkError, cancelled
+    struct Result: Sendable {
+        var savedImage = false
+        var title: String?
+        var imageNetworkError = false
+        var titleNetworkError = false
+        var cancelled = false
     }
 
     private static let session: URLSession = {
@@ -101,31 +129,95 @@ nonisolated enum ThumbnailDownloader {
     }()
 
     private static let maxPageBytes = 512 * 1024
+    private static let maxOEmbedBytes = 64 * 1024
     private static let maxImageBytes = 10 * 1024 * 1024
 
     @concurrent
-    static func download(_ link: URL, to file: URL) async -> Result {
-        do {
-            let imageURL: URL
-            if let videoID = Link.youTubeVideoID(link), let url = Link.youTubeThumbnailURL(videoID: videoID) {
-                imageURL = url
-            } else {
-                // Meta tags live in <head>, so stop reading once it ends.
-                guard let (page, pageURL) = try await fetch(link, limit: maxPageBytes, stopAfter: Array("</head>".utf8)),
-                      let url = Link.previewImageURL(inHTML: String(decoding: page, as: UTF8.self), baseURL: pageURL)
-                else { return .failed }
-                imageURL = url
-            }
-            guard let (image, _) = try await fetch(imageURL, limit: maxImageBytes),
-                  let png = ClipImage.thumbnailPNG(from: image, size: size)
-            else { return .failed }
-            try png.write(to: file, options: .atomic)
-            return .saved
-        } catch {
-            if Task.isCancelled { return .cancelled }
-            // Timeouts, TLS and connection errors are usually transient; worth another try later.
-            return error is URLError ? .networkError : .failed
+    static func download(_ link: URL, to file: URL, needsImage: Bool, needsTitle: Bool) async -> Result {
+        if let videoID = Link.youTubeVideoID(link) {
+            return await downloadYouTube(videoID: videoID, to: file, needsImage: needsImage, needsTitle: needsTitle)
         }
+        var result = Result()
+        do {
+            // Meta tags and <title> live in <head>, so stop reading once it ends.
+            guard let (page, pageURL) = try await fetch(link, limit: maxPageBytes, stopAfter: Array("</head>".utf8)) else {
+                return result
+            }
+            let metadata = Link.metadata(inHTML: String(decoding: page, as: UTF8.self), baseURL: pageURL)
+            if needsTitle {
+                result.title = metadata.title
+            }
+            if needsImage, let imageURL = metadata.imageURL {
+                do {
+                    if let (image, _) = try await fetch(imageURL, limit: maxImageBytes),
+                       let png = ClipImage.thumbnailPNG(from: image, size: size) {
+                        try png.write(to: file, options: .atomic)
+                        result.savedImage = true
+                    }
+                } catch {
+                    if Task.isCancelled {
+                        result.cancelled = true
+                        return result
+                    }
+                    result.imageNetworkError = error is URLError
+                }
+            }
+            return result
+        } catch {
+            if Task.isCancelled {
+                result.cancelled = true
+                return result
+            }
+            // Timeouts, TLS and connection errors are usually transient; worth another try later.
+            let isNetworkError = error is URLError
+            result.imageNetworkError = needsImage && isNetworkError
+            result.titleNetworkError = needsTitle && isNetworkError
+            return result
+        }
+    }
+
+    @concurrent
+    private static func downloadYouTube(videoID: String, to file: URL, needsImage: Bool, needsTitle: Bool) async -> Result {
+        async let imageOutcome: (saved: Bool, networkError: Bool, cancelled: Bool) = {
+            guard needsImage, let imageURL = Link.youTubeThumbnailURL(videoID: videoID) else {
+                return (false, false, false)
+            }
+            do {
+                guard let (image, _) = try await fetch(imageURL, limit: maxImageBytes),
+                      let png = ClipImage.thumbnailPNG(from: image, size: size)
+                else { return (false, false, false) }
+                try png.write(to: file, options: .atomic)
+                return (true, false, false)
+            } catch {
+                if Task.isCancelled { return (false, false, true) }
+                return (false, error is URLError, false)
+            }
+        }()
+
+        async let titleOutcome: (title: String?, networkError: Bool, cancelled: Bool) = {
+            guard needsTitle, let oEmbedURL = Link.youTubeOEmbedURL(videoID: videoID) else {
+                return (nil, false, false)
+            }
+            do {
+                guard let (data, _) = try await fetch(oEmbedURL, limit: maxOEmbedBytes) else {
+                    return (nil, false, false)
+                }
+                return (Link.youTubeOEmbedTitle(inJSON: data), false, false)
+            } catch {
+                if Task.isCancelled { return (nil, false, true) }
+                return (nil, error is URLError, false)
+            }
+        }()
+
+        let image = await imageOutcome
+        let title = await titleOutcome
+        return Result(
+            savedImage: image.saved,
+            title: title.title,
+            imageNetworkError: image.networkError,
+            titleNetworkError: title.networkError,
+            cancelled: image.cancelled || title.cancelled
+        )
     }
 
     /// Downloads a 2xx response body and returns it with the final URL after redirects.

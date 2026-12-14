@@ -35,7 +35,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         self.store = store
         logged("Purge trash") { try store.purgeExpiredTrash() }
         let monitor = PasteboardMonitor(
-            onText: { text, source in logged("Record clip") { try store.record(text, source: source) } },
+            onText: { text, linkTitle, source in logged("Record clip") { try store.record(text, linkTitle: linkTitle, source: source) } },
             onImage: { [weak self] data, source in self?.recordImage(data, source: source) },
             onAccessDenied: { [weak self] in self?.updateStatusIcon() }
         )
