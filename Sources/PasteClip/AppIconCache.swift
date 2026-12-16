@@ -32,7 +32,7 @@ final class AppIconCache {
     }
 
     /// Rasterizes to a single 2x bitmap so `NSCache` does not retain full 1024px icon sets.
-    private static func rasterize(_ source: NSImage, size: CGSize) -> NSImage {
+    static func rasterize(_ source: NSImage, size: CGSize) -> NSImage {
         let pixelsWide = Int(size.width * 2)
         let pixelsHigh = Int(size.height * 2)
         guard let rep = NSBitmapImageRep(

@@ -69,6 +69,93 @@ private final class ResizeHandle: NSView {
     }
 }
 
+/// Compact icon button inside a list row for opening a link or revealing a local path.
+private final class RowActionButton: NSButton {
+    var onAction: (() -> Void)?
+    var isEmphasized = false {
+        didSet { updateAppearance() }
+    }
+    private var isHovered = false {
+        didSet { updateAppearance() }
+    }
+
+    init() {
+        super.init(frame: .zero)
+        isBordered = false
+        imagePosition = .imageOnly
+        refusesFirstResponder = true
+        wantsLayer = true
+        layer?.cornerRadius = 6
+        target = self
+        action = #selector(clicked)
+        updateAppearance()
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
+
+    func resetHover() {
+        isHovered = false
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        for area in trackingAreas {
+            removeTrackingArea(area)
+        }
+        // The panel is non-activating, so hover tracking must stay active in inactive windows.
+        addTrackingArea(NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect], owner: self))
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        isHovered = true
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        isHovered = false
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        updateAppearance()
+    }
+
+    @objc private func clicked() {
+        onAction?()
+    }
+
+    private func updateAppearance() {
+        if isEmphasized {
+            contentTintColor = isHovered
+                ? .alternateSelectedControlTextColor
+                : NSColor.alternateSelectedControlTextColor.withAlphaComponent(0.8)
+            layer?.backgroundColor = isHovered ? NSColor.white.withAlphaComponent(0.18).cgColor : nil
+        } else {
+            contentTintColor = isHovered ? .labelColor : .secondaryLabelColor
+            layer?.backgroundColor = isHovered ? NSColor.labelColor.withAlphaComponent(0.08).cgColor : nil
+        }
+    }
+}
+
+private enum RowOpenAction {
+    case finder(ResolvedLocalPath)
+    case webLink(URL)
+
+    var toolTip: String {
+        switch self {
+        case .finder(let path): "\(path.actionTitle)（⌘↩）"
+        case .webLink: "在浏览器中打开（⌘↩）"
+        }
+    }
+
+    var shortHint: String {
+        switch self {
+        case .finder(let path): path.shortActionTitle
+        case .webLink: "打开链接"
+        }
+    }
+}
+
 /// Keeps the selection in accent color although the search field, not the table, has focus.
 private final class ClipRowView: NSTableRowView {
     override var isEmphasized: Bool {
@@ -100,20 +187,30 @@ private final class ClipCellView: NSTableCellView {
     static let subtitleSpacing: CGFloat = 2
     static let accessoryFont = NSFont.monospacedDigitSystemFont(ofSize: NSFont.systemFontSize, weight: .regular)
     static let sourceIconSize = AppIconCache.size
+    static let openButtonSize: CGFloat = 24
     static let colorSwatchSize: CGFloat = 20
     /// Gap between the row edge and the thumbnail.
     static let imageInset: CGFloat = 4
     /// Height of a row whose thumbnail sits right of the text.
     static let imageRowHeight = imageInset + ThumbnailCache.size.height + imageInset
+    private static let symbolConfig = NSImage.SymbolConfiguration(pointSize: 13, weight: .regular)
     private static let fallbackIcon: NSImage? = {
-        let config = NSImage.SymbolConfiguration(pointSize: 13, weight: .regular)
-        return NSImage(systemSymbolName: "doc.on.clipboard", accessibilityDescription: nil)?
-            .withSymbolConfiguration(config)
+        NSImage(systemSymbolName: "doc.on.clipboard", accessibilityDescription: nil)?
+            .withSymbolConfiguration(symbolConfig)
+    }()
+    private static let finderIcon: NSImage? = {
+        NSImage(systemSymbolName: "folder", accessibilityDescription: "在访达中打开")?
+            .withSymbolConfiguration(symbolConfig)
+    }()
+    private static let linkIcon: NSImage? = {
+        NSImage(systemSymbolName: "arrow.up.right.square", accessibilityDescription: "在浏览器中打开")?
+            .withSymbolConfiguration(symbolConfig)
     }()
 
     private let sourceIconView = NSImageView()
     private let linkTitleLabel = NSTextField(labelWithString: "")
     private let subtitleLabel = NSTextField(labelWithString: "")
+    private let openButton = RowActionButton()
     private let accessoryLabel = NSTextField(labelWithString: "")
     private let colorSwatchView = ColorSwatchView()
     private let thumbnailView = NSImageView()
@@ -164,6 +261,10 @@ private final class ClipCellView: NSTableCellView {
         // The text column stretches, so the accessory sits at the trailing edge.
         textStack.setContentHuggingPriority(.defaultLow - 1, for: .horizontal)
 
+        openButton.setContentHuggingPriority(.required, for: .horizontal)
+        openButton.setContentCompressionResistancePriority(.required, for: .horizontal)
+        openButton.isHidden = true
+
         colorSwatchView.cornerRadius = 5
         colorSwatchView.tileSize = 4
         colorSwatchView.isHidden = true
@@ -174,7 +275,7 @@ private final class ClipCellView: NSTableCellView {
         thumbnailView.layer?.masksToBounds = true
 
         // Hidden views are detached from the stack, so rows without a swatch or thumbnail end with the text.
-        let stack = NSStackView(views: [sourceIconView, textStack, accessoryLabel, colorSwatchView, thumbnailView])
+        let stack = NSStackView(views: [sourceIconView, textStack, openButton, accessoryLabel, colorSwatchView, thumbnailView])
         stack.spacing = Self.spacing
         stack.translatesAutoresizingMaskIntoConstraints = false
         addSubview(stack)
@@ -182,6 +283,8 @@ private final class ClipCellView: NSTableCellView {
         NSLayoutConstraint.activate([
             sourceIconView.widthAnchor.constraint(equalToConstant: Self.sourceIconSize.width),
             sourceIconView.heightAnchor.constraint(equalToConstant: Self.sourceIconSize.height),
+            openButton.widthAnchor.constraint(equalToConstant: Self.openButtonSize),
+            openButton.heightAnchor.constraint(equalToConstant: Self.openButtonSize),
             colorSwatchView.widthAnchor.constraint(equalToConstant: Self.colorSwatchSize),
             colorSwatchView.heightAnchor.constraint(equalToConstant: Self.colorSwatchSize),
             thumbnailView.widthAnchor.constraint(equalToConstant: ThumbnailCache.size.width),
@@ -236,7 +339,8 @@ private final class ClipCellView: NSTableCellView {
 
     /// `linkTitle` sits below a link's URL; `subtitle` sits at the bottom (e.g. relative copy time).
     func configure(text: RowText, linkTitle: RowText?, subtitle: String?, sourceIcon: NSImage?,
-                   color: HexColor?, thumbnail: NSImage?, accessory: String?) {
+                   color: HexColor?, thumbnail: NSImage?, accessory: String?,
+                   openAction: RowOpenAction?, onOpen: (() -> Void)?) {
         self.text = text
         self.linkTitle = linkTitle
         let emphasized = backgroundStyle == .emphasized
@@ -260,6 +364,22 @@ private final class ClipCellView: NSTableCellView {
         subtitleLabel.stringValue = subtitle ?? ""
         subtitleLabel.isHidden = subtitle == nil
         updateSubtitleColor()
+        if let openAction {
+            openButton.image = switch openAction {
+            case .finder: Self.finderIcon
+            case .webLink: Self.linkIcon
+            }
+            openButton.toolTip = openAction.toolTip
+            openButton.onAction = onOpen
+            openButton.isEmphasized = emphasized
+            openButton.isHidden = false
+        } else {
+            openButton.image = nil
+            openButton.toolTip = nil
+            openButton.onAction = nil
+            openButton.resetHover()
+            openButton.isHidden = true
+        }
         colorSwatchView.color = color
         colorSwatchView.isEmphasized = emphasized
         colorSwatchView.isHidden = color == nil
@@ -281,6 +401,12 @@ private final class ClipCellView: NSTableCellView {
         sourceIconView.contentTintColor = nil
         subtitleLabel.stringValue = ""
         subtitleLabel.isHidden = true
+        openButton.image = nil
+        openButton.toolTip = nil
+        openButton.onAction = nil
+        openButton.isEmphasized = false
+        openButton.resetHover()
+        openButton.isHidden = true
         colorSwatchView.color = nil
         colorSwatchView.isEmphasized = false
         colorSwatchView.isHidden = true
@@ -290,13 +416,14 @@ private final class ClipCellView: NSTableCellView {
         accessoryLabel.isHidden = true
     }
 
-    /// The attributed text, link title, subtitle, fallback icon, and swatch border carry their own colors,
+    /// The attributed text, link title, subtitle, fallback icon, action button, and swatch border carry their own colors,
     /// and accessory sits inside a stack view where labels do not update automatically.
     override var backgroundStyle: NSView.BackgroundStyle {
         didSet {
             let emphasized = backgroundStyle == .emphasized
             updateSubtitleColor()
             updateSourceIconTint()
+            openButton.isEmphasized = emphasized
             colorSwatchView.isEmphasized = emphasized
             accessoryLabel.cell?.backgroundStyle = backgroundStyle
             textField?.attributedStringValue = Self.attributedText(text, emphasized: emphasized)
@@ -342,6 +469,7 @@ final class PanelController: NSObject {
     private let store: ClipStore
     private let thumbnails: ThumbnailCache
     private let appIcons = AppIconCache()
+    private let localPaths = LocalPathCache()
     private let onPaste: (ClipContent) -> Void
     private let panel: ClipPanel
     private let listCard = NSGlassEffectView()
@@ -391,6 +519,7 @@ final class PanelController: NSObject {
         super.init()
         configurePanel()
         thumbnails.onLoad = { [weak self] link, title in self?.handleLinkMetadata(link, title: title) }
+        localPaths.onResolve = { [weak self] clipID in self?.reloadRow(forClipID: clipID) }
     }
 
     var isVisible: Bool { panel.isVisible }
@@ -420,6 +549,7 @@ final class PanelController: NSObject {
         thumbnails.reset()
         store.clearThumbnails()
         appIcons.clear()
+        localPaths.reset()
         // Drop cached rows and preview text; the next show reads fresh data anyway.
         rowCount = 0
         pages = [:]
@@ -537,6 +667,7 @@ final class PanelController: NSObject {
 
         previewCard.isHidden = true
         previewCard.onMouseUp = { [weak self] in self?.focusSearchField() }
+        previewCard.onOpenPath = { [weak self] in _ = self?.openSelected() }
 
         let container = MarginView()
         container.onMouseDown = { [weak self] in self?.hide() }
@@ -560,11 +691,13 @@ final class PanelController: NSObject {
         panel.contentView?.layoutSubtreeIfNeeded()
     }
 
-    /// Shows the preview card beside the row for an image, hex color, or truncated text.
+    /// Shows the preview card beside the row for an image, hex color, local path, or truncated text.
     private func updatePreview() {
         isPreviewSuppressedByScroll = false
         let row = tableView.selectedRow
-        guard let clip = clip(at: row) else { hidePreview(); return }
+        let selectedClip = clip(at: row)
+        updateHintLabel(for: selectedClip)
+        guard let clip = selectedClip else { hidePreview(); return }
         let height: CGFloat
         if clip.image != nil {
             guard let loaded = logged("Load image preview", { try store.imagePreview(of: clip.id) }),
@@ -576,6 +709,10 @@ final class PanelController: NSObject {
         } else if let color = hexColor(for: clip) {
             height = previewCard.showColor(color, rawText: clip.preview, usedAt: clip.usedAt,
                                            sourceApp: clip.sourceApp)
+        } else if let path = resolvedPath(for: clip) {
+            let icon = LocalPathCache.icon(for: path, size: PreviewCard.pathIconSize)
+            height = previewCard.showPath(path, icon: icon, usedAt: clip.usedAt,
+                                          sourceApp: clip.sourceApp, matching: query)
         } else {
             guard isTruncated(clip, row: row),
                   let loaded = logged("Load preview", { try store.excerpt(of: clip.id, limit: PreviewCard.characterLimit) }),
@@ -671,10 +808,38 @@ final class PanelController: NSObject {
         return HexColor(parsing: clip.preview)
     }
 
+    private func resolvedPath(for clip: Clip) -> ResolvedLocalPath? {
+        guard clip.image == nil, clip.link == nil else { return nil }
+        return localPaths.resolvedPath(for: clip.id) {
+            guard LocalPath.hasPathPrefix(clip.preview) else { return nil }
+            if !clip.isAbridged {
+                return clip.preview
+            }
+            guard let loaded = logged("Load path text", { try store.excerpt(of: clip.id, limit: LocalPath.maxLength + 1) }),
+                  let excerpt = loaded,
+                  excerpt.length <= LocalPath.maxLength
+            else { return nil }
+            return excerpt.text
+        }
+    }
+
+    private func openAction(for clip: Clip) -> RowOpenAction? {
+        if let link = clip.link {
+            return .webLink(link)
+        }
+        if let path = resolvedPath(for: clip) {
+            return .finder(path)
+        }
+        return nil
+    }
+
     /// Width the row's text label gets.
     private func textWidth(for clip: Clip, row: Int) -> CGFloat {
         var width = tableView.frameOfCell(atColumn: 0, row: row).width - ClipCellView.textPadding
         width -= ClipCellView.sourceIconSize.width + ClipCellView.spacing
+        if openAction(for: clip) != nil {
+            width -= ClipCellView.openButtonSize + ClipCellView.spacing
+        }
         if hexColor(for: clip) != nil {
             width -= ClipCellView.colorSwatchSize + ClipCellView.spacing
         }
@@ -710,7 +875,7 @@ final class PanelController: NSObject {
         tableView.reloadData(forRowIndexes: IndexSet(integersIn: visible.lowerBound..<visible.upperBound), columnIndexes: IndexSet(integer: 0))
         let selected = tableView.selectedRow
         if selected >= 0, selected < 9, let clip = clip(at: selected),
-           clip.image == nil, hexColor(for: clip) == nil {
+           clip.image == nil, hexColor(for: clip) == nil, resolvedPath(for: clip) == nil {
             let shouldShow = isTruncated(clip, row: selected)
             if shouldShow != (previewFrame != nil || isPreviewSuppressedByScroll) {
                 shouldShow ? updatePreview() : hidePreview()
@@ -880,14 +1045,46 @@ final class PanelController: NSObject {
         }
     }
 
+    private func reloadRow(forClipID clipID: Int64) {
+        guard panel.isVisible else { return }
+        var rows = IndexSet()
+        for (page, clips) in pages {
+            let base = page * Self.pageSize
+            for (offset, clip) in clips.enumerated() where clip.id == clipID {
+                rows.insert(base + offset)
+            }
+        }
+        guard !rows.isEmpty else { return }
+        tableView.reloadData(forRowIndexes: rows, columnIndexes: IndexSet(integer: 0))
+        if rows.contains(tableView.selectedRow) {
+            updatePreview()
+        }
+    }
+
     private func updateListAppearance() {
         let inTrash = list == .trash
         trashButton.image = NSImage(systemSymbolName: inTrash ? "trash.fill" : "trash", accessibilityDescription: "回收站")
         trashButton.contentTintColor = inTrash ? .controlAccentColor : .secondaryLabelColor
         searchField.placeholderString = inTrash ? "搜索回收站" : "搜索"
-        hintLabel.stringValue = inTrash
-            ? "↩ 恢复 · ⌘⌫ 永久删除 · ⌘T 返回历史 · 放入 30 天后自动删除"
-            : "↩ 粘贴 · ⌘1–9 快速粘贴 · ⌘⌫ 删除 · ⌘T 回收站"
+        updateHintLabel(for: clip(at: tableView.selectedRow))
+    }
+
+    private func updateHintLabel(for selectedClip: Clip?) {
+        let openHint = selectedClip.flatMap(openAction(for:))?.shortHint
+        switch list {
+        case .history:
+            if let openHint {
+                hintLabel.stringValue = "↩ 粘贴 · ⌘↩ \(openHint) · ⌘1–9 · ⌘⌫ 删除 · ⌘T 回收站"
+            } else {
+                hintLabel.stringValue = "↩ 粘贴 · ⌘1–9 快速粘贴 · ⌘⌫ 删除 · ⌘T 回收站"
+            }
+        case .trash:
+            if let openHint {
+                hintLabel.stringValue = "↩ 恢复 · ⌘↩ \(openHint) · ⌘⌫ 永久删除 · ⌘T 返回历史"
+            } else {
+                hintLabel.stringValue = "↩ 恢复 · ⌘⌫ 永久删除 · ⌘T 返回历史 · 放入 30 天后自动删除"
+            }
+        }
     }
 
     // MARK: - Actions
@@ -988,8 +1185,29 @@ final class PanelController: NSObject {
         activate(tableView.clickedRow)
     }
 
+    private func open(_ action: RowOpenAction) {
+        hide()
+        switch action {
+        case .finder(let path):
+            LocalPathCache.open(path)
+        case .webLink(let url):
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    private func openSelected() -> Bool {
+        guard let clip = clip(at: tableView.selectedRow), let action = openAction(for: clip) else {
+            return false
+        }
+        open(action)
+        return true
+    }
+
     private func handleKeyEquivalent(_ event: NSEvent) -> Bool {
         let modifiers = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        if modifiers.subtracting(.numericPad) == .command, event.keyCode == 36 || event.keyCode == 76 {
+            return openSelected()
+        }
         guard modifiers == .command else { return false }
         if event.keyCode == 51 { // Delete (backspace)
             deleteSelected()
@@ -1078,6 +1296,7 @@ extension PanelController: NSTableViewDataSource, NSTableViewDelegate {
             clip.image.map { store.thumbnail(digest: $0, size: ThumbnailCache.size) }
                 ?? clip.link.flatMap { thumbnails.image(for: $0, needsTitle: clip.linkTitle == nil) }
         } ?? nil
+        let action = clip.flatMap(openAction(for:))
         cell.configure(
             text: clip.map { display($0, row: row).text } ?? RowText(string: ""),
             linkTitle: linkTitle,
@@ -1085,7 +1304,9 @@ extension PanelController: NSTableViewDataSource, NSTableViewDelegate {
             sourceIcon: sourceIcon,
             color: color,
             thumbnail: thumbnail,
-            accessory: accessory(for: row)
+            accessory: accessory(for: row),
+            openAction: action,
+            onOpen: action.map { action in { [weak self] in self?.open(action) } }
         )
         return cell
     }

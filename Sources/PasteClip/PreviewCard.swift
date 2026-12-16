@@ -90,17 +90,19 @@ private final class PreviewTextView: NSTextView {
     }
 }
 
-/// Glass card that shows the full text, image, or color swatch of the selected clip.
+/// Glass card that shows the full text, image, color swatch, or local path of the selected clip.
 final class PreviewCard: NSGlassEffectView {
     static let width: CGFloat = 360
     static let characterLimit = 20_000
     private static let font = NSFont.systemFont(ofSize: NSFont.systemFontSize)
     private static let codeFont = NSFont.monospacedSystemFont(ofSize: NSFont.systemFontSize - 1, weight: .regular)
+    private static let pathDetailFont = NSFont.monospacedSystemFont(ofSize: NSFont.smallSystemFontSize, weight: .regular)
     private static let textInset = NSSize(width: 12, height: 10)
     private static let footerHeight: CGFloat = 28
     private static let imageInset: CGFloat = 12
     private static let colorSwatchHeight: CGFloat = 108
     private static let colorCardHeight: CGFloat = 202
+    static let pathIconSize = CGSize(width: 48, height: 48)
     private static let matchColor = NSColor.systemYellow.withAlphaComponent(0.4)
 
     private let textView = PreviewTextView()
@@ -113,12 +115,19 @@ final class PreviewCard: NSGlassEffectView {
     private let colorSwatch = ColorSwatchView()
     private let colorHexLabel = NSTextField(labelWithString: "")
     private let colorRGBLabel = NSTextField(labelWithString: "")
+    private let pathContainer = NSView()
+    private let pathIconView = NSImageView()
+    private let pathNameLabel = NSTextField(labelWithString: "")
+    private let pathMetaLabel = NSTextField(labelWithString: "")
+    private let pathDetailLabel = NSTextField(wrappingLabelWithString: "")
+    private let pathOpenButton = NSButton()
     private let textScroll = NSScrollView()
 
     var onMouseUp: (() -> Void)? {
         get { textView.onMouseUp }
         set { textView.onMouseUp = newValue }
     }
+    var onOpenPath: (() -> Void)?
 
     init() {
         imageWidthConstraint = imageBackdrop.widthAnchor.constraint(equalToConstant: 0)
@@ -176,8 +185,61 @@ final class PreviewCard: NSGlassEffectView {
             colorContainer.addSubview(view)
         }
 
+        pathIconView.imageScaling = .scaleProportionallyDown
+        pathIconView.setContentHuggingPriority(.required, for: .horizontal)
+        pathIconView.setContentCompressionResistancePriority(.required, for: .horizontal)
+
+        pathNameLabel.font = .systemFont(ofSize: 15, weight: .semibold)
+        pathNameLabel.textColor = .labelColor
+        pathNameLabel.lineBreakMode = .byTruncatingMiddle
+        pathNameLabel.maximumNumberOfLines = 1
+        pathNameLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        pathMetaLabel.font = .monospacedDigitSystemFont(ofSize: NSFont.smallSystemFontSize, weight: .regular)
+        pathMetaLabel.textColor = .secondaryLabelColor
+        pathMetaLabel.lineBreakMode = .byTruncatingTail
+        pathMetaLabel.maximumNumberOfLines = 1
+        pathMetaLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        let pathTitleStack = NSStackView(views: [pathNameLabel, pathMetaLabel])
+        pathTitleStack.orientation = .vertical
+        pathTitleStack.alignment = .leading
+        pathTitleStack.spacing = 3
+
+        let pathHeader = NSStackView(views: [pathIconView, pathTitleStack])
+        pathHeader.spacing = 12
+        pathHeader.alignment = .centerY
+
+        pathDetailLabel.font = Self.pathDetailFont
+        pathDetailLabel.textColor = .secondaryLabelColor
+        pathDetailLabel.maximumNumberOfLines = 4
+        pathDetailLabel.lineBreakMode = .byTruncatingMiddle
+        pathDetailLabel.cell?.truncatesLastVisibleLine = true
+        pathDetailLabel.preferredMaxLayoutWidth = Self.width - 32
+
+        pathOpenButton.bezelStyle = .push
+        pathOpenButton.image = NSImage(systemSymbolName: "folder", accessibilityDescription: nil)
+        pathOpenButton.imagePosition = .imageLeading
+        pathOpenButton.refusesFirstResponder = true
+        pathOpenButton.target = self
+        pathOpenButton.action = #selector(openPathClicked)
+
+        let pathShortcutLabel = NSTextField(labelWithString: "⌘↩")
+        pathShortcutLabel.font = .monospacedDigitSystemFont(ofSize: NSFont.smallSystemFontSize, weight: .regular)
+        pathShortcutLabel.textColor = .tertiaryLabelColor
+
+        let pathActionRow = NSStackView(views: [pathOpenButton, pathShortcutLabel])
+        pathActionRow.spacing = 8
+        pathActionRow.alignment = .centerY
+
+        pathContainer.isHidden = true
+        for view in [pathHeader, pathDetailLabel, pathActionRow] as [NSView] {
+            view.translatesAutoresizingMaskIntoConstraints = false
+            pathContainer.addSubview(view)
+        }
+
         let content = NSView()
-        for view in [textScroll, imageBackdrop, colorContainer, footer] as [NSView] {
+        for view in [textScroll, imageBackdrop, colorContainer, pathContainer, footer] as [NSView] {
             view.translatesAutoresizingMaskIntoConstraints = false
             content.addSubview(view)
         }
@@ -208,6 +270,22 @@ final class PreviewCard: NSGlassEffectView {
             colorLabels.leadingAnchor.constraint(equalTo: colorContainer.leadingAnchor, constant: 16),
             colorLabels.trailingAnchor.constraint(lessThanOrEqualTo: colorContainer.trailingAnchor, constant: -16),
 
+            pathContainer.topAnchor.constraint(equalTo: content.topAnchor),
+            pathContainer.leadingAnchor.constraint(equalTo: content.leadingAnchor),
+            pathContainer.trailingAnchor.constraint(equalTo: content.trailingAnchor),
+            pathContainer.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -Self.footerHeight),
+            pathIconView.widthAnchor.constraint(equalToConstant: Self.pathIconSize.width),
+            pathIconView.heightAnchor.constraint(equalToConstant: Self.pathIconSize.height),
+            pathHeader.topAnchor.constraint(equalTo: pathContainer.topAnchor, constant: 14),
+            pathHeader.leadingAnchor.constraint(equalTo: pathContainer.leadingAnchor, constant: 16),
+            pathHeader.trailingAnchor.constraint(equalTo: pathContainer.trailingAnchor, constant: -16),
+            pathDetailLabel.topAnchor.constraint(equalTo: pathHeader.bottomAnchor, constant: 12),
+            pathDetailLabel.leadingAnchor.constraint(equalTo: pathContainer.leadingAnchor, constant: 16),
+            pathDetailLabel.trailingAnchor.constraint(equalTo: pathContainer.trailingAnchor, constant: -16),
+            pathActionRow.topAnchor.constraint(equalTo: pathDetailLabel.bottomAnchor, constant: 12),
+            pathActionRow.leadingAnchor.constraint(equalTo: pathContainer.leadingAnchor, constant: 16),
+            pathActionRow.trailingAnchor.constraint(lessThanOrEqualTo: pathContainer.trailingAnchor, constant: -16),
+
             footer.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 16),
             footer.trailingAnchor.constraint(lessThanOrEqualTo: content.trailingAnchor, constant: -16),
             footer.centerYAnchor.constraint(equalTo: content.bottomAnchor, constant: -Self.footerHeight / 2),
@@ -227,6 +305,8 @@ final class PreviewCard: NSGlassEffectView {
         imageView.image = nil
         colorContainer.isHidden = true
         colorSwatch.color = nil
+        pathContainer.isHidden = true
+        pathIconView.image = nil
 
         let font = ClipFormat.isCodeLike(text) ? Self.codeFont : Self.font
         let attributed = NSMutableAttributedString(string: text, attributes: [
@@ -263,6 +343,8 @@ final class PreviewCard: NSGlassEffectView {
         textScroll.isHidden = true
         colorContainer.isHidden = true
         colorSwatch.color = nil
+        pathContainer.isHidden = true
+        pathIconView.image = nil
         imageBackdrop.isHidden = false
         imageView.image = image
 
@@ -287,6 +369,8 @@ final class PreviewCard: NSGlassEffectView {
         textScroll.isHidden = true
         imageBackdrop.isHidden = true
         imageView.image = nil
+        pathContainer.isHidden = true
+        pathIconView.image = nil
         colorContainer.isHidden = false
         colorSwatch.color = color
         let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -299,6 +383,61 @@ final class PreviewCard: NSGlassEffectView {
         return Self.colorCardHeight
     }
 
+    /// Shows the file or folder icon, metadata, full path, and Finder action button for a local path clip.
+    func showPath(_ resolved: ResolvedLocalPath, icon: NSImage, usedAt: Date,
+                  sourceApp: String?, matching term: String) -> CGFloat {
+        textScroll.isHidden = true
+        imageBackdrop.isHidden = true
+        imageView.image = nil
+        colorContainer.isHidden = true
+        colorSwatch.color = nil
+        pathContainer.isHidden = false
+
+        pathIconView.image = icon
+        pathNameLabel.stringValue = resolved.displayName
+
+        var metaParts: [String] = []
+        if let kind = resolved.kindDescription, !kind.isEmpty {
+            metaParts.append(kind)
+        }
+        if let fileSize = resolved.fileSize {
+            metaParts.append(fileSize.formatted(.byteCount(style: .file)))
+        }
+        pathMetaLabel.stringValue = metaParts.joined(separator: " · ")
+        pathMetaLabel.isHidden = metaParts.isEmpty
+
+        let pathText = resolved.fullPath
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.lineBreakMode = .byCharWrapping
+        let attributed = NSMutableAttributedString(string: pathText, attributes: [
+            .font: Self.pathDetailFont,
+            .foregroundColor: NSColor.secondaryLabelColor,
+            .paragraphStyle: paragraph,
+        ])
+        let trimmed = term.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty {
+            var start = pathText.startIndex
+            while let range = pathText.range(of: trimmed, options: .caseInsensitive, range: start..<pathText.endIndex) {
+                attributed.addAttribute(.backgroundColor, value: Self.matchColor, range: NSRange(range, in: pathText))
+                start = range.upperBound
+            }
+        }
+        pathDetailLabel.attributedStringValue = attributed
+        pathOpenButton.title = resolved.actionTitle
+        pathOpenButton.toolTip = "\(resolved.actionTitle)（⌘↩）"
+        footer.stringValue = Self.footerText(sourceApp: sourceApp, usedAt: usedAt, details: [])
+
+        let maxDetailWidth = Self.width - 32
+        let lineHeight = ceil(Self.pathDetailFont.ascender - Self.pathDetailFont.descender + Self.pathDetailFont.leading)
+        let measuredDetailHeight = attributed.boundingRect(
+            with: NSSize(width: maxDetailWidth, height: .greatestFiniteMagnitude),
+            options: [.usesLineFragmentOrigin, .usesFontLeading]
+        ).height.rounded(.up)
+        let detailHeight = min(measuredDetailHeight, ceil(lineHeight * 4) + 2)
+        let buttonHeight = max(pathOpenButton.fittingSize.height, 26)
+        return 14 + Self.pathIconSize.height + 12 + detailHeight + 12 + buttonHeight + 10 + Self.footerHeight
+    }
+
     /// Releases the shown content.
     func clear() {
         textView.textStorage?.setAttributedString(NSAttributedString())
@@ -306,6 +445,13 @@ final class PreviewCard: NSGlassEffectView {
         imageBackdrop.isHidden = true
         colorSwatch.color = nil
         colorContainer.isHidden = true
+        pathIconView.image = nil
+        pathDetailLabel.attributedStringValue = NSAttributedString()
+        pathContainer.isHidden = true
+    }
+
+    @objc private func openPathClicked() {
+        onOpenPath?()
     }
 
     /// Copies the selected preview text. Returns false when nothing is selected.
