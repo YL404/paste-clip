@@ -85,7 +85,7 @@ private final class RowActionButton: NSButton {
         imagePosition = .imageOnly
         refusesFirstResponder = true
         wantsLayer = true
-        layer?.cornerRadius = 6
+        layer?.cornerRadius = 4
         target = self
         action = #selector(clicked)
         updateAppearance()
@@ -187,36 +187,39 @@ private final class ClipCellView: NSTableCellView {
     static let subtitleSpacing: CGFloat = 2
     static let accessoryFont = NSFont.monospacedDigitSystemFont(ofSize: NSFont.systemFontSize, weight: .regular)
     static let sourceIconSize = AppIconCache.size
-    static let openButtonSize: CGFloat = 24
+    static let openButtonSize = CGSize(width: 20, height: 16)
     static let colorSwatchSize: CGFloat = 20
     /// Gap between the row edge and the thumbnail.
     static let imageInset: CGFloat = 4
     /// Height of a row whose thumbnail sits right of the text.
     static let imageRowHeight = imageInset + ThumbnailCache.size.height + imageInset
     private static let symbolConfig = NSImage.SymbolConfiguration(pointSize: 13, weight: .regular)
+    private static let actionSymbolConfig = NSImage.SymbolConfiguration(pointSize: 10.5, weight: .medium)
     private static let fallbackIcon: NSImage? = {
         NSImage(systemSymbolName: "doc.on.clipboard", accessibilityDescription: nil)?
             .withSymbolConfiguration(symbolConfig)
     }()
     private static let finderIcon: NSImage? = {
         NSImage(systemSymbolName: "folder", accessibilityDescription: "在访达中打开")?
-            .withSymbolConfiguration(symbolConfig)
+            .withSymbolConfiguration(actionSymbolConfig)
     }()
     private static let linkIcon: NSImage? = {
         NSImage(systemSymbolName: "arrow.up.right.square", accessibilityDescription: "在浏览器中打开")?
-            .withSymbolConfiguration(symbolConfig)
+            .withSymbolConfiguration(actionSymbolConfig)
     }()
 
     private let sourceIconView = NSImageView()
     private let linkTitleLabel = NSTextField(labelWithString: "")
     private let subtitleLabel = NSTextField(labelWithString: "")
     private let openButton = RowActionButton()
+    private let metaRow: NSStackView
     private let accessoryLabel = NSTextField(labelWithString: "")
     private let colorSwatchView = ColorSwatchView()
     private let thumbnailView = NSImageView()
     private var isFallbackIcon = false
 
     init() {
+        metaRow = NSStackView(views: [subtitleLabel, openButton])
         super.init(frame: .zero)
         identifier = Self.identifier
         sourceIconView.imageScaling = .scaleProportionallyDown
@@ -249,10 +252,21 @@ private final class ClipCellView: NSTableCellView {
         subtitleLabel.lineBreakMode = .byTruncatingTail
         subtitleLabel.maximumNumberOfLines = 1
         subtitleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        subtitleLabel.setContentHuggingPriority(.defaultLow - 1, for: .horizontal)
+        subtitleLabel.setContentHuggingPriority(.defaultHigh, for: .horizontal)
         subtitleLabel.isHidden = true
 
-        let textStack = NSStackView(views: [label, linkTitleLabel, subtitleLabel])
+        openButton.setContentHuggingPriority(.required, for: .horizontal)
+        openButton.setContentCompressionResistancePriority(.required, for: .horizontal)
+        openButton.isHidden = true
+
+        metaRow.orientation = .horizontal
+        metaRow.alignment = .centerY
+        metaRow.spacing = 4
+        metaRow.setHuggingPriority(.defaultHigh, for: .horizontal)
+        metaRow.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        metaRow.isHidden = true
+
+        let textStack = NSStackView(views: [label, linkTitleLabel, metaRow])
         textStack.orientation = .vertical
         textStack.alignment = .leading
         textStack.spacing = Self.subtitleSpacing
@@ -260,10 +274,6 @@ private final class ClipCellView: NSTableCellView {
         textStack.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         // The text column stretches, so the accessory sits at the trailing edge.
         textStack.setContentHuggingPriority(.defaultLow - 1, for: .horizontal)
-
-        openButton.setContentHuggingPriority(.required, for: .horizontal)
-        openButton.setContentCompressionResistancePriority(.required, for: .horizontal)
-        openButton.isHidden = true
 
         colorSwatchView.cornerRadius = 5
         colorSwatchView.tileSize = 4
@@ -275,7 +285,7 @@ private final class ClipCellView: NSTableCellView {
         thumbnailView.layer?.masksToBounds = true
 
         // Hidden views are detached from the stack, so rows without a swatch or thumbnail end with the text.
-        let stack = NSStackView(views: [sourceIconView, textStack, openButton, accessoryLabel, colorSwatchView, thumbnailView])
+        let stack = NSStackView(views: [sourceIconView, textStack, accessoryLabel, colorSwatchView, thumbnailView])
         stack.spacing = Self.spacing
         stack.translatesAutoresizingMaskIntoConstraints = false
         addSubview(stack)
@@ -283,8 +293,8 @@ private final class ClipCellView: NSTableCellView {
         NSLayoutConstraint.activate([
             sourceIconView.widthAnchor.constraint(equalToConstant: Self.sourceIconSize.width),
             sourceIconView.heightAnchor.constraint(equalToConstant: Self.sourceIconSize.height),
-            openButton.widthAnchor.constraint(equalToConstant: Self.openButtonSize),
-            openButton.heightAnchor.constraint(equalToConstant: Self.openButtonSize),
+            openButton.widthAnchor.constraint(equalToConstant: Self.openButtonSize.width),
+            openButton.heightAnchor.constraint(equalToConstant: Self.openButtonSize.height),
             colorSwatchView.widthAnchor.constraint(equalToConstant: Self.colorSwatchSize),
             colorSwatchView.heightAnchor.constraint(equalToConstant: Self.colorSwatchSize),
             thumbnailView.widthAnchor.constraint(equalToConstant: ThumbnailCache.size.width),
@@ -380,6 +390,7 @@ private final class ClipCellView: NSTableCellView {
             openButton.resetHover()
             openButton.isHidden = true
         }
+        metaRow.isHidden = subtitle == nil && openAction == nil
         colorSwatchView.color = color
         colorSwatchView.isEmphasized = emphasized
         colorSwatchView.isHidden = color == nil
@@ -407,6 +418,7 @@ private final class ClipCellView: NSTableCellView {
         openButton.isEmphasized = false
         openButton.resetHover()
         openButton.isHidden = true
+        metaRow.isHidden = true
         colorSwatchView.color = nil
         colorSwatchView.isEmphasized = false
         colorSwatchView.isHidden = true
@@ -837,9 +849,6 @@ final class PanelController: NSObject {
     private func textWidth(for clip: Clip, row: Int) -> CGFloat {
         var width = tableView.frameOfCell(atColumn: 0, row: row).width - ClipCellView.textPadding
         width -= ClipCellView.sourceIconSize.width + ClipCellView.spacing
-        if openAction(for: clip) != nil {
-            width -= ClipCellView.openButtonSize + ClipCellView.spacing
-        }
         if hexColor(for: clip) != nil {
             width -= ClipCellView.colorSwatchSize + ClipCellView.spacing
         }
@@ -1296,7 +1305,7 @@ extension PanelController: NSTableViewDataSource, NSTableViewDelegate {
             clip.image.map { store.thumbnail(digest: $0, size: ThumbnailCache.size) }
                 ?? clip.link.flatMap { thumbnails.image(for: $0, needsTitle: clip.linkTitle == nil) }
         } ?? nil
-        let action = clip.flatMap(openAction(for:))
+        let action = list == .history ? clip.flatMap(openAction(for:)) : nil
         cell.configure(
             text: clip.map { display($0, row: row).text } ?? RowText(string: ""),
             linkTitle: linkTitle,
