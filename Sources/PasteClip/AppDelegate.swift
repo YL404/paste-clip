@@ -42,11 +42,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         monitor.start()
         self.monitor = monitor
 
-        panel = PanelController(store: store, thumbnails: thumbnails) { [weak self] content in
-            Paster.paste(content)
-            self?.monitor?.ignoreCurrentChange()
-            self?.updateStatusIcon()
-        }
+        panel = PanelController(
+            store: store,
+            thumbnails: thumbnails,
+            onPaste: { [weak self] content in
+                Paster.paste(content)
+                self?.monitor?.ignoreCurrentChange()
+                self?.updateStatusIcon()
+            },
+            onOpenSettings: { [weak self] in
+                self?.showSettings()
+            }
+        )
 
         let hotKey = HotKey { [weak self] in self?.togglePanel() }
         if !hotKey.register(.load()) {

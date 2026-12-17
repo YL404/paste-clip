@@ -31,6 +31,8 @@ Requires macOS 26.
 | ⌘T | Switch between history and trash |
 | Return (in trash) | Restore the clip to the top of history |
 | ⌫ / ⌘⌫ (in trash) | Delete the clip for good |
+| ⌘, | Open Settings |
+| Long-press and drag | Move the panel |
 | Esc / click outside | Close |
 
 The menu bar menu has an item to empty the trash. The interface is in Chinese.

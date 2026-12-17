@@ -3,8 +3,15 @@ import AppKit
 /// Borderless panel that takes keyboard focus without activating the app,
 /// so the previously active app stays frontmost and receives the paste.
 private final class ClipPanel: NSPanel {
+    private static let longPressDuration: TimeInterval = 0.25
+    private static let longPressSlop: CGFloat = 5
+
     var keyEquivalentHandler: ((NSEvent) -> Bool)?
     var onModifiersChanged: ((NSEvent.ModifierFlags) -> Void)?
+    var canLongPressDrag: ((NSPoint) -> Bool)?
+    var onDragBegin: ((NSPoint) -> Void)?
+    var onDrag: ((NSPoint) -> Void)?
+    var onDragEnd: (() -> Void)?
 
     override var canBecomeKey: Bool { true }
 
@@ -16,8 +23,69 @@ private final class ClipPanel: NSPanel {
     override func sendEvent(_ event: NSEvent) {
         if event.type == .flagsChanged {
             onModifiersChanged?(event.modifierFlags.intersection(.deviceIndependentFlagsMask))
+        } else if event.type == .leftMouseDown,
+                  event.clickCount == 1,
+                  event.modifierFlags.intersection([.command, .option, .control, .shift]).isEmpty,
+                  canLongPressDrag?(event.locationInWindow) == true {
+            handleLongPressDrag(with: event)
+            return
         }
         super.sendEvent(event)
+    }
+
+    /// Waits briefly for a stationary press to become a panel drag; otherwise replays the click or drag.
+    private func handleLongPressDrag(with downEvent: NSEvent) {
+        let startLocation = downEvent.locationInWindow
+        let deadline = Date(timeIntervalSinceNow: Self.longPressDuration)
+        var forwardEvent: NSEvent?
+
+        while isVisible {
+            guard let next = nextEvent(
+                matching: [.leftMouseUp, .leftMouseDragged, .rightMouseDown, .otherMouseDown, .scrollWheel],
+                until: deadline,
+                inMode: .eventTracking,
+                dequeue: true
+            ) else {
+                break
+            }
+            if next.type == .leftMouseDragged {
+                let dx = next.locationInWindow.x - startLocation.x
+                let dy = next.locationInWindow.y - startLocation.y
+                if hypot(dx, dy) <= Self.longPressSlop {
+                    continue
+                }
+            }
+            forwardEvent = next
+            break
+        }
+
+        if let forwardEvent {
+            NSApp.postEvent(forwardEvent, atStart: true)
+            super.sendEvent(downEvent)
+            return
+        }
+        guard isVisible else { return }
+
+        NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now)
+        NSCursor.closedHand.push()
+        onDragBegin?(NSEvent.mouseLocation)
+        defer {
+            onDragEnd?()
+            NSCursor.pop()
+        }
+
+        while isVisible, let next = nextEvent(
+            matching: [.leftMouseDragged, .leftMouseUp],
+            until: .distantFuture,
+            inMode: .eventTracking,
+            dequeue: true
+        ) {
+            if next.type == .leftMouseUp {
+                break
+            }
+            NSCursor.closedHand.set()
+            onDrag?(NSEvent.mouseLocation)
+        }
     }
 }
 
@@ -483,6 +551,7 @@ final class PanelController: NSObject {
     private let appIcons = AppIconCache()
     private let localPaths = LocalPathCache()
     private let onPaste: (ClipContent) -> Void
+    private let onOpenSettings: () -> Void
     private let panel: ClipPanel
     private let listCard = NSGlassEffectView()
     private let previewCard = PreviewCard()
@@ -515,11 +584,19 @@ final class PanelController: NSObject {
     private var previewFrame: NSRect?
     private var isPreviewSuppressedByScroll = false
     private var visibleFrame = NSRect.zero
+    private var dragStartMouse: NSPoint?
+    private var dragStartCardOrigin: NSPoint?
 
-    init(store: ClipStore, thumbnails: ThumbnailCache, onPaste: @escaping (ClipContent) -> Void) {
+    init(
+        store: ClipStore,
+        thumbnails: ThumbnailCache,
+        onPaste: @escaping (ClipContent) -> Void,
+        onOpenSettings: @escaping () -> Void
+    ) {
         self.store = store
         self.thumbnails = thumbnails
         self.onPaste = onPaste
+        self.onOpenSettings = onOpenSettings
         panel = ClipPanel(
             contentRect: .zero,
             styleMask: [.nonactivatingPanel, .borderless],
@@ -594,6 +671,10 @@ final class PanelController: NSObject {
         panel.delegate = self
         panel.keyEquivalentHandler = { [weak self] event in self?.handleKeyEquivalent(event) ?? false }
         panel.onModifiersChanged = { [weak self] flags in self?.modifiersChanged(flags) }
+        panel.canLongPressDrag = { [weak self] point in self?.canStartLongPressDrag(at: point) ?? false }
+        panel.onDragBegin = { [weak self] mouse in self?.beginDraggingPanel(at: mouse) }
+        panel.onDrag = { [weak self] mouse in self?.dragPanel(to: mouse) }
+        panel.onDragEnd = { [weak self] in self?.endDraggingPanel() }
 
         searchField.isBordered = false
         searchField.drawsBackground = false
@@ -694,13 +775,25 @@ final class PanelController: NSObject {
     private func layoutWindow() {
         let cards = previewFrame.map(cardFrame.union) ?? cardFrame
         let frame = cards.insetBy(dx: -Self.margin, dy: -Self.margin)
-        panel.setFrame(frame, display: panel.isVisible)
-        listCard.frame = cardFrame.offsetBy(dx: -frame.minX, dy: -frame.minY)
-        if let previewFrame {
-            previewCard.frame = previewFrame.offsetBy(dx: -frame.minX, dy: -frame.minY)
+        let listFrame = cardFrame.offsetBy(dx: -frame.minX, dy: -frame.minY)
+        let nextPreviewFrame = previewFrame?.offsetBy(dx: -frame.minX, dy: -frame.minY)
+        let sizeChanged = panel.frame.size != frame.size
+        let subviewsChanged = listCard.frame != listFrame
+            || previewCard.isHidden != (previewFrame == nil)
+            || (nextPreviewFrame != nil && previewCard.frame != nextPreviewFrame)
+        if sizeChanged {
+            panel.setFrame(frame, display: panel.isVisible)
+        } else if panel.frame.origin != frame.origin {
+            panel.setFrameOrigin(frame.origin)
         }
-        previewCard.isHidden = previewFrame == nil
-        panel.contentView?.layoutSubtreeIfNeeded()
+        if subviewsChanged {
+            listCard.frame = listFrame
+            if let nextPreviewFrame {
+                previewCard.frame = nextPreviewFrame
+            }
+            previewCard.isHidden = previewFrame == nil
+            panel.contentView?.layoutSubtreeIfNeeded()
+        }
     }
 
     /// Shows the preview card beside the row for an image, hex color, local path, or truncated text.
@@ -756,10 +849,10 @@ final class PanelController: NSObject {
         let rowRect = tableView.rect(ofRow: row)
         let visibleRowsRect = tableView.visibleRect
         guard visibleRowsRect.intersects(rowRect) else { return nil }
-        let rowInWindow = tableView.convert(rowRect, to: nil)
-        let rowOnScreen = panel.convertToScreen(rowInWindow)
-        let scrollInWindow = tableView.convert(visibleRowsRect, to: nil)
-        let scrollOnScreen = panel.convertToScreen(scrollInWindow)
+        let rowInCard = tableView.convert(rowRect, to: listCard)
+        let rowOnScreen = rowInCard.offsetBy(dx: cardFrame.minX, dy: cardFrame.minY)
+        let scrollInCard = tableView.convert(visibleRowsRect, to: listCard)
+        let scrollOnScreen = scrollInCard.offsetBy(dx: cardFrame.minX, dy: cardFrame.minY)
         let anchorTop = min(max(rowOnScreen.maxY, scrollOnScreen.minY), scrollOnScreen.maxY)
         // Right of the list, or left when the screen has no room on the right.
         var frame = NSRect(x: cardFrame.maxX + Self.previewGap, y: anchorTop - height,
@@ -981,6 +1074,59 @@ final class PanelController: NSObject {
         UserDefaults.standard.set(Double(draggedListHeight), forKey: Self.listHeightKey)
         updateCardFrame()
         updatePreview()
+    }
+
+    private func canStartLongPressDrag(at windowPoint: NSPoint) -> Bool {
+        guard let container = panel.contentView else { return false }
+        let pointInContainer = container.convert(windowPoint, from: nil)
+        guard let hit = listCard.hitTest(pointInContainer) else { return false }
+        if hit.isDescendant(of: resizeHandle) { return false }
+        var view: NSView? = hit
+        while let current = view {
+            if current is NSButton || current is NSScroller {
+                return false
+            }
+            if current === listCard { break }
+            view = current.superview
+        }
+        return true
+    }
+
+    private func beginDraggingPanel(at mouse: NSPoint) {
+        dragStartMouse = mouse
+        dragStartCardOrigin = cardFrame.origin
+    }
+
+    private func dragPanel(to mouse: NSPoint) {
+        guard let startMouse = dragStartMouse, let startOrigin = dragStartCardOrigin else { return }
+        if let screen = NSScreen.screens.first(where: { NSMouseInRect(mouse, $0.frame, false) }) {
+            visibleFrame = screen.visibleFrame
+        }
+        var card = NSRect(
+            x: startOrigin.x + (mouse.x - startMouse.x),
+            y: startOrigin.y + (mouse.y - startMouse.y),
+            width: cardFrame.width,
+            height: cardFrame.height
+        )
+        let maxX = max(visibleFrame.minX, visibleFrame.maxX - card.width)
+        let maxY = max(visibleFrame.minY, visibleFrame.maxY - card.height)
+        card.origin.x = min(max(card.minX, visibleFrame.minX), maxX)
+        card.origin.y = min(max(card.minY, visibleFrame.minY), maxY)
+        guard card != cardFrame else { return }
+        cardFrame = card
+        if let shown = previewFrame {
+            previewFrame = previewFrame(forRow: tableView.selectedRow, height: shown.height)
+        }
+        layoutWindow()
+    }
+
+    private func endDraggingPanel() {
+        dragStartMouse = nil
+        dragStartCardOrigin = nil
+        if cardFrame.height > visibleFrame.height {
+            updateCardFrame()
+            updatePreview()
+        }
     }
 
     private func clip(at row: Int) -> Clip? {
@@ -1212,6 +1358,11 @@ final class PanelController: NSObject {
         return true
     }
 
+    private func openSettings() {
+        hide()
+        onOpenSettings()
+    }
+
     private func handleKeyEquivalent(_ event: NSEvent) -> Bool {
         let modifiers = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
         if modifiers.subtracting(.numericPad) == .command, event.keyCode == 36 || event.keyCode == 76 {
@@ -1223,6 +1374,8 @@ final class PanelController: NSObject {
             return true
         }
         switch event.charactersIgnoringModifiers {
+        case ",", "，":
+            openSettings()
         case "t":
             toggleList()
         case let key? where list == .history && key.count == 1 && ("1"..."9").contains(key):
