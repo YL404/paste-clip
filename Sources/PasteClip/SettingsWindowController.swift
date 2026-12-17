@@ -2,9 +2,135 @@ import AppKit
 import Carbon.HIToolbox
 import ServiceManagement
 
+/// macOS inset grouped container matching System Settings section cards.
+private final class InsetGroupView: NSView {
+    private let cornerRadius: CGFloat = 10
+
+    override func draw(_ dirtyRect: NSRect) {
+        let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        let highContrast = NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
+        let fill: NSColor = isDark
+            ? NSColor.white.withAlphaComponent(0.055)
+            : NSColor.white.withAlphaComponent(0.68)
+        let border: NSColor = isDark
+            ? NSColor.white.withAlphaComponent(highContrast ? 0.24 : 0.10)
+            : NSColor.black.withAlphaComponent(highContrast ? 0.22 : 0.08)
+
+        let path = NSBezierPath(roundedRect: bounds, xRadius: cornerRadius, yRadius: cornerRadius)
+        fill.setFill()
+        path.fill()
+
+        let strokeRect = bounds.insetBy(dx: 0.5, dy: 0.5)
+        let strokePath = NSBezierPath(
+            roundedRect: strokeRect,
+            xRadius: max(cornerRadius - 0.5, 0),
+            yRadius: max(cornerRadius - 0.5, 0)
+        )
+        strokePath.lineWidth = 1
+        border.setStroke()
+        strokePath.stroke()
+    }
+}
+
+/// Small circular legend dot paired with storage category labels.
+private final class ColorDotView: NSView {
+    private let color: NSColor
+
+    init(color: NSColor) {
+        self.color = color
+        super.init(frame: .zero)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
+
+    override var intrinsicContentSize: NSSize { NSSize(width: 7, height: 7) }
+
+    override func draw(_ dirtyRect: NSRect) {
+        color.setFill()
+        NSBezierPath(ovalIn: bounds).fill()
+    }
+}
+
+/// Horizontal segmented bar visualizing database, image, and link cache disk usage.
+private final class StorageBarView: NSView {
+    struct Segment {
+        let bytes: Int64
+        let color: NSColor
+    }
+
+    var segments: [Segment] = [] {
+        didSet { needsDisplay = true }
+    }
+
+    override var intrinsicContentSize: NSSize {
+        NSSize(width: NSView.noIntrinsicMetric, height: 7)
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let radius = bounds.height / 2
+        let clipPath = NSBezierPath(roundedRect: bounds, xRadius: radius, yRadius: radius)
+        NSGraphicsContext.saveGraphicsState()
+        clipPath.addClip()
+
+        let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        let track = isDark ? NSColor.white.withAlphaComponent(0.10) : NSColor.black.withAlphaComponent(0.08)
+        track.setFill()
+        bounds.fill()
+
+        let active = segments.filter { $0.bytes > 0 }
+        let total = active.reduce(Int64(0)) { $0 + $1.bytes }
+        guard total > 0, bounds.width > 0 else {
+            NSGraphicsContext.restoreGraphicsState()
+            return
+        }
+
+        let gap: CGFloat = 1.5
+        let minSegmentWidth: CGFloat = 4
+        let totalGaps = CGFloat(max(active.count - 1, 0)) * gap
+        let usableWidth = max(bounds.width - totalGaps, 0)
+
+        var widths = active.map { segment -> CGFloat in
+            max(minSegmentWidth, usableWidth * CGFloat(segment.bytes) / CGFloat(total))
+        }
+        let sumWidths = widths.reduce(0, +)
+        if sumWidths > usableWidth, sumWidths > 0 {
+            let scale = usableWidth / sumWidths
+            widths = widths.map { $0 * scale }
+        }
+
+        var x: CGFloat = 0
+        for (index, segment) in active.enumerated() {
+            let w = index == active.count - 1 ? max(0, bounds.width - x) : widths[index]
+            segment.color.setFill()
+            NSRect(x: x, y: 0, width: w, height: bounds.height).fill()
+            x += w + gap
+        }
+        NSGraphicsContext.restoreGraphicsState()
+    }
+}
+
+/// Subtle green confirmation pill shown after storage cleanup completes.
+private final class FeedbackBannerView: NSView {
+    private let cornerRadius: CGFloat = 7
+
+    override func draw(_ dirtyRect: NSRect) {
+        let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        let fill = NSColor.systemGreen.withAlphaComponent(isDark ? 0.16 : 0.12)
+        let path = NSBezierPath(roundedRect: bounds, xRadius: cornerRadius, yRadius: cornerRadius)
+        fill.setFill()
+        path.fill()
+    }
+}
+
 /// Settings window with shortcut recorder, launch-at-login switch, and storage usage controls.
 /// Created on demand and released when closed, so it costs no memory while unused.
 final class SettingsWindowController: NSObject {
+    private static let windowWidth: CGFloat = 420
+    private static let databaseColor = NSColor.systemBlue
+    private static let imagesColor = NSColor.systemGreen
+    private static let cacheColor = NSColor.systemOrange
+
     private struct StorageSnapshot {
         let usage: DiskUsage
         let historyCount: Int
@@ -57,14 +183,17 @@ final class SettingsWindowController: NSObject {
     private var window: NSWindow?
     private var recordButton: NSButton?
     private var messageLabel: NSTextField?
-    private var launchAtLoginCheckbox: NSButton?
+    private var launchAtLoginSwitch: NSSwitch?
     private var storageTotalLabel: NSTextField?
-    private var databaseDetailLabel: NSTextField?
-    private var imagesDetailLabel: NSTextField?
-    private var cacheDetailLabel: NSTextField?
+    private var storageBarView: StorageBarView?
+    private var databaseCountLabel: NSTextField?
+    private var databaseSizeLabel: NSTextField?
+    private var imagesCountLabel: NSTextField?
+    private var imagesSizeLabel: NSTextField?
+    private var cacheSizeLabel: NSTextField?
     private var clearCacheButton: NSButton?
     private var emptyTrashButton: NSButton?
-    private var storageFeedbackRow: NSStackView?
+    private var storageFeedbackBanner: FeedbackBannerView?
     private var storageFeedbackLabel: NSTextField?
     private var keyMonitor: Any?
     private var storageTask: Task<Void, Never>?
@@ -83,7 +212,7 @@ final class SettingsWindowController: NSObject {
         let window = window ?? makeWindow()
         self.window = window
         // The user may have changed login items in System Settings meanwhile.
-        launchAtLoginCheckbox?.state = SMAppService.mainApp.status == .enabled ? .on : .off
+        launchAtLoginSwitch?.state = SMAppService.mainApp.status == .enabled ? .on : .off
         refreshStorage(showLoading: storageTotalLabel?.stringValue.isEmpty != false)
         NSApp.activate()
         window.makeKeyAndOrderFront(nil)
@@ -105,38 +234,109 @@ final class SettingsWindowController: NSObject {
     }
 
     private func makeWindow() -> NSWindow {
-        let label = NSTextField(labelWithString: "唤出快捷键：")
+        // MARK: General Section
+        let generalHeading = Self.makeSectionHeading("通用")
+        let generalGroup = InsetGroupView()
+        generalGroup.translatesAutoresizingMaskIntoConstraints = false
+
+        let shortcutLabel = NSTextField(labelWithString: "唤出快捷键")
+        shortcutLabel.font = .systemFont(ofSize: NSFont.systemFontSize)
+        shortcutLabel.textColor = .labelColor
+
         let button = NSButton(title: Shortcut.load().displayString, target: self, action: #selector(startRecording))
-        button.widthAnchor.constraint(greaterThanOrEqualToConstant: 140).isActive = true
-        let message = NSTextField(labelWithString: "")
+        button.setAccessibilityLabel("录制唤出快捷键")
+        button.widthAnchor.constraint(greaterThanOrEqualToConstant: 128).isActive = true
+
+        let shortcutRow = Self.makeFormRow(leading: shortcutLabel, trailing: button)
+
+        let message = NSTextField(wrappingLabelWithString: "")
         message.textColor = .secondaryLabelColor
         message.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
-        let checkbox = NSButton(checkboxWithTitle: "开机时自动启动", target: self, action: #selector(toggleLaunchAtLogin))
+        message.preferredMaxLayoutWidth = Self.windowWidth - 56
+        message.isHidden = true
 
-        let separator = NSBox()
-        separator.boxType = .separator
+        let shortcutBlock = NSStackView(views: [shortcutRow, message])
+        shortcutBlock.orientation = .vertical
+        shortcutBlock.alignment = .leading
+        shortcutBlock.spacing = 6
+        shortcutBlock.edgeInsets = NSEdgeInsets(top: 10, left: 12, bottom: 10, right: 12)
+        shortcutBlock.translatesAutoresizingMaskIntoConstraints = false
 
-        let totalLabel = NSTextField(labelWithString: "")
-        totalLabel.font = .monospacedDigitSystemFont(ofSize: NSFont.systemFontSize, weight: .medium)
+        let generalDivider = HairlineView()
+        generalDivider.translatesAutoresizingMaskIntoConstraints = false
 
-        let dbDetail = Self.makeDetailValueLabel()
-        let imgDetail = Self.makeDetailValueLabel()
-        let cacheDetail = Self.makeDetailValueLabel()
-        let detailGrid = NSGridView(views: [
-            [Self.makeDetailTitleLabel("文本与索引"), dbDetail],
-            [Self.makeDetailTitleLabel("图片"), imgDetail],
-            [Self.makeDetailTitleLabel("链接缓存"), cacheDetail],
-        ])
-        detailGrid.rowSpacing = 4
-        detailGrid.columnSpacing = 12
-        detailGrid.column(at: 0).xPlacement = .leading
-        detailGrid.column(at: 1).xPlacement = .leading
+        let loginLabel = NSTextField(labelWithString: "开机时自动启动")
+        loginLabel.font = .systemFont(ofSize: NSFont.systemFontSize)
+        loginLabel.textColor = .labelColor
+
+        let loginSwitch = NSSwitch()
+        loginSwitch.controlSize = .small
+        loginSwitch.target = self
+        loginSwitch.action = #selector(toggleLaunchAtLogin)
+        loginSwitch.setAccessibilityLabel("开机时自动启动")
+
+        let loginRow = Self.makeFormRow(leading: loginLabel, trailing: loginSwitch)
+        let loginContainer = NSStackView(views: [loginRow])
+        loginContainer.orientation = .vertical
+        loginContainer.alignment = .leading
+        loginContainer.edgeInsets = NSEdgeInsets(top: 9, left: 12, bottom: 9, right: 12)
+        loginContainer.translatesAutoresizingMaskIntoConstraints = false
+
+        let generalStack = NSStackView(views: [shortcutBlock, generalDivider, loginContainer])
+        generalStack.orientation = .vertical
+        generalStack.alignment = .leading
+        generalStack.spacing = 0
+        generalStack.translatesAutoresizingMaskIntoConstraints = false
+        generalGroup.addSubview(generalStack)
+
+        // MARK: Storage Section
+        let storageHeading = Self.makeSectionHeading("存储空间")
+        let storageGroup = InsetGroupView()
+        storageGroup.translatesAutoresizingMaskIntoConstraints = false
+
+        let totalTitle = NSTextField(labelWithString: "数据总占用")
+        totalTitle.font = .systemFont(ofSize: NSFont.systemFontSize)
+        totalTitle.textColor = .labelColor
+
+        let totalValue = NSTextField(labelWithString: "")
+        totalValue.font = .monospacedDigitSystemFont(ofSize: NSFont.systemFontSize, weight: .semibold)
+        totalValue.textColor = .labelColor
+        totalValue.alignment = .right
+
+        let totalRow = Self.makeFormRow(leading: totalTitle, trailing: totalValue)
+
+        let bar = StorageBarView()
+        bar.translatesAutoresizingMaskIntoConstraints = false
+
+        let dbCount = Self.makeCountLabel()
+        let dbSize = Self.makeSizeLabel()
+        let dbRow = Self.makeStorageRow(color: Self.databaseColor, title: "文本与索引", countLabel: dbCount, sizeLabel: dbSize)
+
+        let imgCount = Self.makeCountLabel()
+        let imgSize = Self.makeSizeLabel()
+        let imgRow = Self.makeStorageRow(color: Self.imagesColor, title: "图片", countLabel: imgCount, sizeLabel: imgSize)
+
+        let cacheSize = Self.makeSizeLabel()
+        let cacheRow = Self.makeStorageRow(color: Self.cacheColor, title: "链接缓存", countLabel: nil, sizeLabel: cacheSize)
+
+        let breakdownStack = NSStackView(views: [dbRow, imgRow, cacheRow])
+        breakdownStack.orientation = .vertical
+        breakdownStack.alignment = .leading
+        breakdownStack.spacing = 6
+
+        let actionsDivider = HairlineView()
+        actionsDivider.translatesAutoresizingMaskIntoConstraints = false
 
         let clearCache = NSButton(title: "清理链接缓存", target: self, action: #selector(clearThumbnailCache))
         clearCache.isEnabled = false
         let emptyTrash = NSButton(title: "清空回收站…", target: self, action: #selector(confirmEmptyTrash))
         emptyTrash.isEnabled = false
-        let actionRow = NSStackView(views: [clearCache, emptyTrash])
+
+        let actionSpacer = NSView()
+        actionSpacer.setContentHuggingPriority(.defaultLow - 1, for: .horizontal)
+        let actionRow = NSStackView(views: [actionSpacer, clearCache, emptyTrash])
+        actionRow.orientation = .horizontal
+        actionRow.alignment = .centerY
         actionRow.spacing = 8
 
         let feedbackIcon = NSImageView()
@@ -150,38 +350,96 @@ final class SettingsWindowController: NSObject {
         feedbackLabel.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
         feedbackLabel.textColor = .secondaryLabelColor
         feedbackLabel.lineBreakMode = .byTruncatingTail
+        feedbackLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
-        let feedbackRow = NSStackView(views: [feedbackIcon, feedbackLabel])
-        feedbackRow.spacing = 5
-        feedbackRow.alignment = .centerY
-        feedbackRow.alphaValue = 0
-        feedbackRow.setAccessibilityHidden(true)
+        let feedbackStack = NSStackView(views: [feedbackIcon, feedbackLabel])
+        feedbackStack.orientation = .horizontal
+        feedbackStack.alignment = .centerY
+        feedbackStack.spacing = 6
+        feedbackStack.translatesAutoresizingMaskIntoConstraints = false
 
-        let row = NSStackView(views: [label, button])
-        let stack = NSStackView(views: [row, message, checkbox, separator, totalLabel, detailGrid, actionRow, feedbackRow])
-        stack.orientation = .vertical
-        stack.alignment = .leading
-        stack.spacing = 8
-        stack.edgeInsets = NSEdgeInsets(top: 20, left: 20, bottom: 14, right: 20)
-        stack.setCustomSpacing(14, after: checkbox)
-        stack.setCustomSpacing(14, after: separator)
-        stack.setCustomSpacing(12, after: detailGrid)
-        stack.setCustomSpacing(6, after: actionRow)
-        stack.translatesAutoresizingMaskIntoConstraints = false
+        let feedbackBanner = FeedbackBannerView()
+        feedbackBanner.translatesAutoresizingMaskIntoConstraints = false
+        feedbackBanner.addSubview(feedbackStack)
+        feedbackBanner.isHidden = true
+
+        let storageStack = NSStackView(views: [totalRow, bar, breakdownStack, actionsDivider, actionRow, feedbackBanner])
+        storageStack.orientation = .vertical
+        storageStack.alignment = .leading
+        storageStack.spacing = 10
+        storageStack.edgeInsets = NSEdgeInsets(top: 11, left: 12, bottom: 12, right: 12)
+        storageStack.setCustomSpacing(8, after: totalRow)
+        storageStack.setCustomSpacing(10, after: breakdownStack)
+        storageStack.setCustomSpacing(10, after: actionsDivider)
+        storageStack.setCustomSpacing(8, after: actionRow)
+        storageStack.translatesAutoresizingMaskIntoConstraints = false
+        storageGroup.addSubview(storageStack)
+
+        // MARK: Root Layout
+        let generalSection = NSStackView(views: [generalHeading, generalGroup])
+        generalSection.orientation = .vertical
+        generalSection.alignment = .leading
+        generalSection.spacing = 6
+
+        let storageSection = NSStackView(views: [storageHeading, storageGroup])
+        storageSection.orientation = .vertical
+        storageSection.alignment = .leading
+        storageSection.spacing = 6
+
+        let root = NSStackView(views: [generalSection, storageSection])
+        root.orientation = .vertical
+        root.alignment = .leading
+        root.spacing = 14
+        root.edgeInsets = NSEdgeInsets(top: 16, left: 16, bottom: 16, right: 16)
+        root.translatesAutoresizingMaskIntoConstraints = false
 
         let container = NSView()
-        container.addSubview(stack)
+        container.addSubview(root)
+
+        let groupWidth = Self.windowWidth - 32
+        let innerWidth = groupWidth - 24
         NSLayoutConstraint.activate([
-            stack.topAnchor.constraint(equalTo: container.topAnchor),
-            stack.leadingAnchor.constraint(equalTo: container.leadingAnchor),
-            stack.trailingAnchor.constraint(equalTo: container.trailingAnchor),
-            stack.bottomAnchor.constraint(equalTo: container.bottomAnchor),
-            stack.widthAnchor.constraint(greaterThanOrEqualToConstant: 380),
-            separator.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -40),
+            root.topAnchor.constraint(equalTo: container.topAnchor),
+            root.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+            root.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+            root.bottomAnchor.constraint(equalTo: container.bottomAnchor),
+            container.widthAnchor.constraint(equalToConstant: Self.windowWidth),
+
+            generalGroup.widthAnchor.constraint(equalToConstant: groupWidth),
+            generalStack.topAnchor.constraint(equalTo: generalGroup.topAnchor),
+            generalStack.leadingAnchor.constraint(equalTo: generalGroup.leadingAnchor),
+            generalStack.trailingAnchor.constraint(equalTo: generalGroup.trailingAnchor),
+            generalStack.bottomAnchor.constraint(equalTo: generalGroup.bottomAnchor),
+            shortcutBlock.widthAnchor.constraint(equalToConstant: groupWidth),
+            shortcutRow.widthAnchor.constraint(equalToConstant: innerWidth),
+            generalDivider.widthAnchor.constraint(equalToConstant: groupWidth),
+            generalDivider.heightAnchor.constraint(equalToConstant: 0.5),
+            loginContainer.widthAnchor.constraint(equalToConstant: groupWidth),
+            loginRow.widthAnchor.constraint(equalToConstant: innerWidth),
+
+            storageGroup.widthAnchor.constraint(equalToConstant: groupWidth),
+            storageStack.topAnchor.constraint(equalTo: storageGroup.topAnchor),
+            storageStack.leadingAnchor.constraint(equalTo: storageGroup.leadingAnchor),
+            storageStack.trailingAnchor.constraint(equalTo: storageGroup.trailingAnchor),
+            storageStack.bottomAnchor.constraint(equalTo: storageGroup.bottomAnchor),
+            totalRow.widthAnchor.constraint(equalToConstant: innerWidth),
+            bar.widthAnchor.constraint(equalToConstant: innerWidth),
+            bar.heightAnchor.constraint(equalToConstant: 7),
+            dbRow.widthAnchor.constraint(equalToConstant: innerWidth),
+            imgRow.widthAnchor.constraint(equalToConstant: innerWidth),
+            cacheRow.widthAnchor.constraint(equalToConstant: innerWidth),
+            actionsDivider.widthAnchor.constraint(equalToConstant: innerWidth),
+            actionsDivider.heightAnchor.constraint(equalToConstant: 0.5),
+            actionRow.widthAnchor.constraint(equalToConstant: innerWidth),
+            feedbackBanner.widthAnchor.constraint(equalToConstant: innerWidth),
+            feedbackStack.topAnchor.constraint(equalTo: feedbackBanner.topAnchor, constant: 6),
+            feedbackStack.bottomAnchor.constraint(equalTo: feedbackBanner.bottomAnchor, constant: -6),
+            feedbackStack.leadingAnchor.constraint(equalTo: feedbackBanner.leadingAnchor, constant: 10),
+            feedbackStack.trailingAnchor.constraint(lessThanOrEqualTo: feedbackBanner.trailingAnchor, constant: -10),
         ])
 
         let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 380, height: 240),
+            contentRect: NSRect(x: 0, y: 0, width: Self.windowWidth, height: 320),
             styleMask: [.titled, .closable],
             backing: .buffered,
             defer: true
@@ -190,39 +448,111 @@ final class SettingsWindowController: NSObject {
         window.contentView = container
         window.isReleasedWhenClosed = false
         window.delegate = self
-        window.layoutIfNeeded()
+        container.layoutSubtreeIfNeeded()
+        window.setContentSize(container.fittingSize)
         window.center()
 
         recordButton = button
         messageLabel = message
-        launchAtLoginCheckbox = checkbox
-        storageTotalLabel = totalLabel
-        databaseDetailLabel = dbDetail
-        imagesDetailLabel = imgDetail
-        cacheDetailLabel = cacheDetail
+        launchAtLoginSwitch = loginSwitch
+        storageTotalLabel = totalValue
+        storageBarView = bar
+        databaseCountLabel = dbCount
+        databaseSizeLabel = dbSize
+        imagesCountLabel = imgCount
+        imagesSizeLabel = imgSize
+        cacheSizeLabel = cacheSize
         clearCacheButton = clearCache
         emptyTrashButton = emptyTrash
-        storageFeedbackRow = feedbackRow
+        storageFeedbackBanner = feedbackBanner
         storageFeedbackLabel = feedbackLabel
         return window
     }
 
-    private static func makeDetailTitleLabel(_ text: String) -> NSTextField {
-        let label = NSTextField(labelWithString: text)
-        label.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
+    private static func makeSectionHeading(_ title: String) -> NSTextField {
+        let label = NSTextField(labelWithString: "  \(title)")
+        label.font = .systemFont(ofSize: NSFont.smallSystemFontSize, weight: .semibold)
         label.textColor = .secondaryLabelColor
         return label
     }
 
-    private static func makeDetailValueLabel() -> NSTextField {
-        let label = NSTextField(labelWithString: "—")
-        label.font = .monospacedDigitSystemFont(ofSize: NSFont.smallSystemFontSize, weight: .regular)
+    private static func makeFormRow(leading: NSView, trailing: NSView) -> NSStackView {
+        let spacer = NSView()
+        spacer.setContentHuggingPriority(.defaultLow - 1, for: .horizontal)
+        trailing.setContentHuggingPriority(.required, for: .horizontal)
+        trailing.setContentCompressionResistancePriority(.required, for: .horizontal)
+        let row = NSStackView(views: [leading, spacer, trailing])
+        row.orientation = .horizontal
+        row.alignment = .centerY
+        row.spacing = 8
+        return row
+    }
+
+    private static func makeCountLabel() -> NSTextField {
+        let label = NSTextField(labelWithString: "")
+        label.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
         label.textColor = .secondaryLabelColor
+        label.lineBreakMode = .byTruncatingTail
+        label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         return label
+    }
+
+    private static func makeSizeLabel() -> NSTextField {
+        let label = NSTextField(labelWithString: "—")
+        label.font = .monospacedDigitSystemFont(ofSize: NSFont.smallSystemFontSize, weight: .medium)
+        label.textColor = .secondaryLabelColor
+        label.alignment = .right
+        label.setContentHuggingPriority(.required, for: .horizontal)
+        label.setContentCompressionResistancePriority(.required, for: .horizontal)
+        return label
+    }
+
+    private static func makeStorageRow(
+        color: NSColor,
+        title: String,
+        countLabel: NSTextField?,
+        sizeLabel: NSTextField
+    ) -> NSStackView {
+        let dot = ColorDotView(color: color)
+        dot.setContentHuggingPriority(.required, for: .horizontal)
+        dot.setContentCompressionResistancePriority(.required, for: .horizontal)
+
+        let titleLabel = NSTextField(labelWithString: title)
+        titleLabel.font = .systemFont(ofSize: 12)
+        titleLabel.textColor = .labelColor
+        titleLabel.setContentHuggingPriority(.required, for: .horizontal)
+        titleLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
+
+        var views: [NSView] = [dot, titleLabel]
+        if let countLabel {
+            views.append(countLabel)
+        }
+        let spacer = NSView()
+        spacer.setContentHuggingPriority(.defaultLow - 1, for: .horizontal)
+        views.append(spacer)
+        views.append(sizeLabel)
+
+        let row = NSStackView(views: views)
+        row.orientation = .horizontal
+        row.alignment = .centerY
+        row.spacing = 7
+        return row
     }
 
     private static func formatBytes(_ bytes: Int64) -> String {
         bytes.formatted(.byteCount(style: .file))
+    }
+
+    /// Resizes the window to its updated Auto Layout height while keeping the top edge anchored.
+    private func resizeWindowKeepingTop() {
+        guard let window, let content = window.contentView else { return }
+        content.layoutSubtreeIfNeeded()
+        let fitting = content.fittingSize
+        let currentFrame = window.frame
+        let targetFrame = window.frameRect(forContentRect: NSRect(origin: .zero, size: fitting))
+        guard abs(targetFrame.height - currentFrame.height) > 0.5 else { return }
+        let newOrigin = NSPoint(x: currentFrame.minX, y: currentFrame.maxY - targetFrame.height)
+        window.setFrame(NSRect(origin: newOrigin, size: targetFrame.size), display: true, animate: false)
     }
 
     // MARK: - Storage
@@ -230,10 +560,13 @@ final class SettingsWindowController: NSObject {
     private func refreshStorage(showLoading: Bool) {
         storageTask?.cancel()
         if showLoading {
-            storageTotalLabel?.stringValue = "数据占用：计算中…"
-            databaseDetailLabel?.stringValue = "—"
-            imagesDetailLabel?.stringValue = "—"
-            cacheDetailLabel?.stringValue = "—"
+            storageTotalLabel?.stringValue = "计算中…"
+            storageBarView?.segments = []
+            databaseCountLabel?.stringValue = ""
+            databaseSizeLabel?.stringValue = "—"
+            imagesCountLabel?.stringValue = ""
+            imagesSizeLabel?.stringValue = "—"
+            cacheSizeLabel?.stringValue = "—"
         }
         let databaseURL = store.url
         let imagesDirectory = store.imagesDirectory
@@ -254,10 +587,17 @@ final class SettingsWindowController: NSObject {
 
     private func applyStorage(_ usage: DiskUsage, historyCount: Int, trashCount: Int) {
         currentStorage = StorageSnapshot(usage: usage, historyCount: historyCount, trashCount: trashCount)
-        storageTotalLabel?.stringValue = "数据占用：\(Self.formatBytes(usage.totalBytes))"
-        databaseDetailLabel?.stringValue = "\(Self.formatBytes(usage.databaseBytes))（历史 \(historyCount.formatted()) 条 · 回收站 \(trashCount.formatted()) 条）"
-        imagesDetailLabel?.stringValue = "\(Self.formatBytes(usage.imagesBytes))（\(usage.imageCount.formatted()) 张）"
-        cacheDetailLabel?.stringValue = Self.formatBytes(usage.thumbnailCacheBytes)
+        storageTotalLabel?.stringValue = Self.formatBytes(usage.totalBytes)
+        storageBarView?.segments = [
+            .init(bytes: usage.databaseBytes, color: Self.databaseColor),
+            .init(bytes: usage.imagesBytes, color: Self.imagesColor),
+            .init(bytes: usage.thumbnailCacheBytes, color: Self.cacheColor),
+        ]
+        databaseCountLabel?.stringValue = "历史 \(historyCount.formatted()) 条 · 回收站 \(trashCount.formatted()) 条"
+        databaseSizeLabel?.stringValue = Self.formatBytes(usage.databaseBytes)
+        imagesCountLabel?.stringValue = "\(usage.imageCount.formatted()) 张"
+        imagesSizeLabel?.stringValue = Self.formatBytes(usage.imagesBytes)
+        cacheSizeLabel?.stringValue = Self.formatBytes(usage.thumbnailCacheBytes)
         if cacheClearTask == nil {
             clearCacheButton?.isEnabled = usage.thumbnailCacheBytes > 0
         }
@@ -281,22 +621,42 @@ final class SettingsWindowController: NSObject {
     }
 
     private func applyStorageFeedback(animated: Bool) {
-        guard let row = storageFeedbackRow, let label = storageFeedbackLabel else { return }
+        guard let banner = storageFeedbackBanner, let label = storageFeedbackLabel else { return }
         if let feedback = storageFeedback {
             label.stringValue = feedback.message
-            row.setAccessibilityHidden(false)
-            if animated {
+            let wasHidden = banner.isHidden
+            banner.isHidden = false
+            if wasHidden {
+                resizeWindowKeepingTop()
+            }
+            if animated, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+                banner.alphaValue = 0
                 NSAnimationContext.runAnimationGroup { context in
                     context.duration = 0.15
-                    row.animator().alphaValue = 1
+                    banner.animator().alphaValue = 1
                 }
             } else {
-                row.alphaValue = 1
+                banner.alphaValue = 1
             }
         } else {
-            row.alphaValue = 0
+            let wasVisible = !banner.isHidden
+            banner.isHidden = true
+            banner.alphaValue = 1
             label.stringValue = ""
-            row.setAccessibilityHidden(true)
+            if wasVisible {
+                resizeWindowKeepingTop()
+            }
+        }
+    }
+
+    private func setGeneralMessage(_ text: String) {
+        guard let messageLabel else { return }
+        let shouldHide = text.isEmpty
+        let changed = messageLabel.isHidden != shouldHide
+        messageLabel.stringValue = text
+        messageLabel.isHidden = shouldHide
+        if changed {
+            resizeWindowKeepingTop()
         }
     }
 
@@ -365,20 +725,20 @@ final class SettingsWindowController: NSObject {
     @objc private func toggleLaunchAtLogin() {
         let service = SMAppService.mainApp
         do {
-            if launchAtLoginCheckbox?.state == .on {
+            if launchAtLoginSwitch?.state == .on {
                 try service.register()
             } else {
                 try service.unregister()
             }
-            messageLabel?.stringValue = ""
+            setGeneralMessage("")
         } catch {
-            messageLabel?.stringValue = "无法修改开机启动：\(error.localizedDescription)"
+            setGeneralMessage("无法修改开机启动：\(error.localizedDescription)")
         }
         if service.status == .requiresApproval {
-            messageLabel?.stringValue = "请在系统设置的“登录项”中允许 PasteClip"
+            setGeneralMessage("请在系统设置的“登录项”中允许 PasteClip")
             SMAppService.openSystemSettingsLoginItems()
         }
-        launchAtLoginCheckbox?.state = service.status == .enabled ? .on : .off
+        launchAtLoginSwitch?.state = service.status == .enabled ? .on : .off
     }
 
     @objc private func startRecording() {
@@ -386,7 +746,8 @@ final class SettingsWindowController: NSObject {
         // Release the current shortcut so pressing it again can be recorded.
         hotKey.unregister()
         recordButton?.title = "请按下快捷键…"
-        messageLabel?.stringValue = "需包含 ⌘、⌃ 或 ⌥；按 Esc 取消"
+        recordButton?.bezelColor = .controlAccentColor
+        setGeneralMessage("需包含 ⌘、⌃ 或 ⌥；按 Esc 取消")
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             guard let self else { return event }
             return self.record(event) ? nil : event
@@ -424,8 +785,9 @@ final class SettingsWindowController: NSObject {
         if !hotKey.register(current) {
             log.error("Failed to register the global shortcut")
         }
+        recordButton?.bezelColor = nil
         recordButton?.title = current.displayString
-        messageLabel?.stringValue = message
+        setGeneralMessage(message)
     }
 
     private static func carbonModifiers(_ flags: NSEvent.ModifierFlags) -> UInt32 {
@@ -461,14 +823,17 @@ extension SettingsWindowController: NSWindowDelegate {
         window = nil
         recordButton = nil
         messageLabel = nil
-        launchAtLoginCheckbox = nil
+        launchAtLoginSwitch = nil
         storageTotalLabel = nil
-        databaseDetailLabel = nil
-        imagesDetailLabel = nil
-        cacheDetailLabel = nil
+        storageBarView = nil
+        databaseCountLabel = nil
+        databaseSizeLabel = nil
+        imagesCountLabel = nil
+        imagesSizeLabel = nil
+        cacheSizeLabel = nil
         clearCacheButton = nil
         emptyTrashButton = nil
-        storageFeedbackRow = nil
+        storageFeedbackBanner = nil
         storageFeedbackLabel = nil
         currentStorage = nil
         pendingCleanup = nil
