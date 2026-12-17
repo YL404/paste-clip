@@ -96,7 +96,7 @@ final class ImageThumbnailCache {
 /// The original PNGs behind image clips, stored outside the SQLite database so a page
 /// of rows never holds image data. Files are named by their content hash and shared.
 final class ImageStorage {
-    private let directory: URL
+    let directory: URL
 
     init() throws {
         directory = try FileManager.default

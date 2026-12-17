@@ -53,7 +53,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             log.error("Failed to register the global shortcut")
         }
         self.hotKey = hotKey
-        settings = SettingsWindowController(hotKey: hotKey)
+        settings = SettingsWindowController(hotKey: hotKey, store: store, thumbnails: thumbnails)
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         let menu = NSMenu()
         menu.delegate = self
@@ -129,15 +129,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc private func emptyTrash() {
-        let alert = NSAlert()
-        alert.messageText = "清空回收站？"
-        alert.informativeText = "回收站中的记录将被永久删除，无法恢复。"
-        alert.addButton(withTitle: "清空")
-        alert.addButton(withTitle: "取消")
-        alert.buttons[0].hasDestructiveAction = true
+        let alert = SettingsWindowController.makeEmptyTrashAlert()
         NSApp.activate()
         guard alert.runModal() == .alertFirstButtonReturn, let store else { return }
         logged("Empty trash") { try store.emptyTrash() }
+        settings?.refreshStorageIfVisible()
     }
 
     // MARK: - Helpers

@@ -6,7 +6,7 @@ import CryptoKit
 final class ThumbnailCache {
     static let size = ThumbnailDownloader.size
 
-    private let directory: URL
+    let directory: URL
     private let memory = NSCache<NSURL, NSImage>()
     private var tasks: [URL: (id: UUID, task: Task<Void, Never>)] = [:]
     /// Links without a usable image or title; retried after the next launch.
@@ -61,6 +61,12 @@ final class ThumbnailCache {
         networkFailedImages = []
         networkFailedTitles = []
         memory.removeAllObjects()
+    }
+
+    /// Cancels in-flight downloads, drops decoded images, and deletes cached thumbnail files on disk.
+    func clearDiskCache() async throws {
+        reset()
+        try await StorageUsage.clearDirectory(directory)
     }
 
     private func fetch(_ link: URL, to file: URL, needsImage: Bool, needsTitle: Bool) {

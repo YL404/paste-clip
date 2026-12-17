@@ -59,6 +59,9 @@ final class ClipStore {
     private static let matchLead = 12
     private static let excerptLength = 160
 
+    let url: URL
+    var imagesDirectory: URL { images.directory }
+
     private let db: OpaquePointer
     private let images: ImageStorage
     private let imagesCache = ImageThumbnailCache()
@@ -67,6 +70,7 @@ final class ClipStore {
 
     // The store lives for the whole process, so the connection is never closed explicitly.
     init(url: URL, images: ImageStorage) throws {
+        self.url = url
         self.images = images
         var handle: OpaquePointer?
         let rc = sqlite3_open_v2(url.path, &handle, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, nil)
