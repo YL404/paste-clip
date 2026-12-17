@@ -3,12 +3,11 @@ import AppKit
 /// Borderless panel that takes keyboard focus without activating the app,
 /// so the previously active app stays frontmost and receives the paste.
 private final class ClipPanel: NSPanel {
-    private static let longPressDuration: TimeInterval = 0.25
-    private static let longPressSlop: CGFloat = 5
+    private static let dragThreshold: CGFloat = 4
 
     var keyEquivalentHandler: ((NSEvent) -> Bool)?
     var onModifiersChanged: ((NSEvent.ModifierFlags) -> Void)?
-    var canLongPressDrag: ((NSPoint) -> Bool)?
+    var canDragPanel: ((NSPoint) -> Bool)?
     var onDragBegin: ((NSPoint) -> Void)?
     var onDrag: ((NSPoint) -> Void)?
     var onDragEnd: (() -> Void)?
@@ -26,53 +25,52 @@ private final class ClipPanel: NSPanel {
         } else if event.type == .leftMouseDown,
                   event.clickCount == 1,
                   event.modifierFlags.intersection([.command, .option, .control, .shift]).isEmpty,
-                  canLongPressDrag?(event.locationInWindow) == true {
-            handleLongPressDrag(with: event)
+                  canDragPanel?(event.locationInWindow) == true {
+            handlePanelDrag(with: event)
             return
         }
         super.sendEvent(event)
     }
 
-    /// Waits briefly for a stationary press to become a panel drag; otherwise replays the click or drag.
-    private func handleLongPressDrag(with downEvent: NSEvent) {
+    /// Starts moving the panel as soon as the pointer moves past the drag threshold;
+    /// otherwise replays the click to the underlying view.
+    private func handlePanelDrag(with downEvent: NSEvent) {
         let startLocation = downEvent.locationInWindow
-        let deadline = Date(timeIntervalSinceNow: Self.longPressDuration)
-        var forwardEvent: NSEvent?
+        let startScreenMouse = NSEvent.mouseLocation
+        var startedDragging = false
 
         while isVisible {
             guard let next = nextEvent(
                 matching: [.leftMouseUp, .leftMouseDragged, .rightMouseDown, .otherMouseDown, .scrollWheel],
-                until: deadline,
+                until: .distantFuture,
                 inMode: .eventTracking,
                 dequeue: true
             ) else {
-                break
+                return
             }
             if next.type == .leftMouseDragged {
                 let dx = next.locationInWindow.x - startLocation.x
                 let dy = next.locationInWindow.y - startLocation.y
-                if hypot(dx, dy) <= Self.longPressSlop {
+                if hypot(dx, dy) < Self.dragThreshold {
                     continue
                 }
+                startedDragging = true
+                break
             }
-            forwardEvent = next
-            break
-        }
-
-        if let forwardEvent {
-            NSApp.postEvent(forwardEvent, atStart: true)
+            NSApp.postEvent(next, atStart: true)
             super.sendEvent(downEvent)
             return
         }
-        guard isVisible else { return }
 
-        NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now)
-        NSCursor.closedHand.push()
-        onDragBegin?(NSEvent.mouseLocation)
+        guard startedDragging, isVisible else { return }
+
+        NSCursor.arrow.push()
+        onDragBegin?(startScreenMouse)
         defer {
             onDragEnd?()
             NSCursor.pop()
         }
+        onDrag?(NSEvent.mouseLocation)
 
         while isVisible, let next = nextEvent(
             matching: [.leftMouseDragged, .leftMouseUp],
@@ -83,7 +81,7 @@ private final class ClipPanel: NSPanel {
             if next.type == .leftMouseUp {
                 break
             }
-            NSCursor.closedHand.set()
+            NSCursor.arrow.set()
             onDrag?(NSEvent.mouseLocation)
         }
     }
@@ -671,7 +669,7 @@ final class PanelController: NSObject {
         panel.delegate = self
         panel.keyEquivalentHandler = { [weak self] event in self?.handleKeyEquivalent(event) ?? false }
         panel.onModifiersChanged = { [weak self] flags in self?.modifiersChanged(flags) }
-        panel.canLongPressDrag = { [weak self] point in self?.canStartLongPressDrag(at: point) ?? false }
+        panel.canDragPanel = { [weak self] point in self?.canStartPanelDrag(at: point) ?? false }
         panel.onDragBegin = { [weak self] mouse in self?.beginDraggingPanel(at: mouse) }
         panel.onDrag = { [weak self] mouse in self?.dragPanel(to: mouse) }
         panel.onDragEnd = { [weak self] in self?.endDraggingPanel() }
@@ -1076,11 +1074,16 @@ final class PanelController: NSObject {
         updatePreview()
     }
 
-    private func canStartLongPressDrag(at windowPoint: NSPoint) -> Bool {
+    private func canStartPanelDrag(at windowPoint: NSPoint) -> Bool {
         guard let container = panel.contentView else { return false }
         let pointInContainer = container.convert(windowPoint, from: nil)
         guard let hit = listCard.hitTest(pointInContainer) else { return false }
         if hit.isDescendant(of: resizeHandle) { return false }
+        if !searchField.stringValue.isEmpty,
+           hit.isDescendant(of: searchField)
+            || (searchField.currentEditor().map { hit.isDescendant(of: $0) } ?? false) {
+            return false
+        }
         var view: NSView? = hit
         while let current = view {
             if current is NSButton || current is NSScroller {
