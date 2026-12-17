@@ -52,6 +52,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             },
             onOpenSettings: { [weak self] in
                 self?.showSettings()
+            },
+            onEmptyTrash: { [weak self] in
+                self?.emptyTrash()
             }
         )
 

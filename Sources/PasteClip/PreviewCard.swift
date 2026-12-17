@@ -1,5 +1,70 @@
 import AppKit
 
+/// Hairline divider using semantic separator color so it adapts to Light/Dark and Increased Contrast.
+final class HairlineView: NSView {
+    override var intrinsicContentSize: NSSize {
+        NSSize(width: NSView.noIntrinsicMetric, height: 0.5)
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        NSColor.separatorColor.setFill()
+        dirtyRect.fill()
+    }
+}
+
+/// Image view that draws a subtle inset outline above the image so bright/dark edges stay crisp on glass.
+final class BorderedImageView: NSImageView {
+    var cornerRadius: CGFloat = 6 {
+        didSet {
+            layer?.cornerRadius = cornerRadius
+            needsDisplay = true
+        }
+    }
+    var isEmphasized = false {
+        didSet {
+            if isEmphasized != oldValue {
+                needsDisplay = true
+            }
+        }
+    }
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        layer?.cornerRadius = cornerRadius
+        layer?.masksToBounds = true
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
+
+    override func draw(_ dirtyRect: NSRect) {
+        super.draw(dirtyRect)
+        guard image != nil else { return }
+        let strokeRect = bounds.insetBy(dx: 0.5, dy: 0.5)
+        let strokePath = NSBezierPath(
+            roundedRect: strokeRect,
+            xRadius: max(cornerRadius - 0.5, 0),
+            yRadius: max(cornerRadius - 0.5, 0)
+        )
+        strokePath.lineWidth = 1
+        let highContrast = NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
+        let border: NSColor
+        if isEmphasized {
+            border = NSColor.white.withAlphaComponent(highContrast ? 0.55 : 0.36)
+        } else {
+            let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            if isDark {
+                border = NSColor.white.withAlphaComponent(highContrast ? 0.28 : 0.14)
+            } else {
+                border = NSColor.black.withAlphaComponent(highContrast ? 0.24 : 0.12)
+            }
+        }
+        border.setStroke()
+        strokePath.stroke()
+    }
+}
+
 /// Subtle light/dark checkerboard drawn behind transparent images and translucent color swatches.
 final class CheckerboardView: NSView {
     var tileSize: CGFloat = 6 {
@@ -98,17 +163,21 @@ final class PreviewCard: NSGlassEffectView {
     private static let codeFont = NSFont.monospacedSystemFont(ofSize: NSFont.systemFontSize - 1, weight: .regular)
     private static let pathDetailFont = NSFont.monospacedSystemFont(ofSize: NSFont.smallSystemFontSize, weight: .regular)
     private static let textInset = NSSize(width: 12, height: 10)
+    private static let proseLineSpacing: CGFloat = 3.5
+    private static let codeLineSpacing: CGFloat = 2.5
     private static let footerHeight: CGFloat = 28
-    private static let imageInset: CGFloat = 12
+    private static let imageInset: CGFloat = 10
     private static let colorSwatchHeight: CGFloat = 108
-    private static let colorCardHeight: CGFloat = 202
+    private static let colorCardHeight: CGFloat = 198
     static let pathIconSize = CGSize(width: 48, height: 48)
-    private static let matchColor = NSColor.systemYellow.withAlphaComponent(0.4)
+    private static let matchColor = NSColor.systemYellow.withAlphaComponent(0.38)
 
     private let textView = PreviewTextView()
-    private let footer = NSTextField(labelWithString: "")
+    private let footerDivider = HairlineView()
+    private let footerLeft = NSTextField(labelWithString: "")
+    private let footerRight = NSTextField(labelWithString: "")
     private let imageBackdrop = CheckerboardView()
-    private let imageView = NSImageView()
+    private let imageView = BorderedImageView()
     private let imageWidthConstraint: NSLayoutConstraint
     private let imageHeightConstraint: NSLayoutConstraint
     private let colorContainer = NSView()
@@ -147,11 +216,22 @@ final class PreviewCard: NSGlassEffectView {
 
         textScroll.documentView = textView
         textScroll.drawsBackground = false
-        textScroll.hasVerticalScroller = false
+        textScroll.hasVerticalScroller = true
+        textScroll.autohidesScrollers = true
+        textScroll.scrollerStyle = .overlay
 
-        footer.textColor = .secondaryLabelColor
-        footer.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
-        footer.lineBreakMode = .byTruncatingTail
+        footerLeft.textColor = .secondaryLabelColor
+        footerLeft.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
+        footerLeft.lineBreakMode = .byTruncatingTail
+        footerLeft.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        footerLeft.setContentHuggingPriority(.defaultLow - 1, for: .horizontal)
+
+        footerRight.textColor = .secondaryLabelColor
+        footerRight.font = .monospacedDigitSystemFont(ofSize: NSFont.smallSystemFontSize, weight: .regular)
+        footerRight.alignment = .right
+        footerRight.lineBreakMode = .byTruncatingTail
+        footerRight.setContentCompressionResistancePriority(.required, for: .horizontal)
+        footerRight.setContentHuggingPriority(.required, for: .horizontal)
 
         imageBackdrop.tileSize = 6
         imageBackdrop.wantsLayer = true
@@ -159,11 +239,12 @@ final class PreviewCard: NSGlassEffectView {
         imageBackdrop.layer?.masksToBounds = true
         imageBackdrop.isHidden = true
 
+        imageView.cornerRadius = 8
         imageView.imageScaling = .scaleAxesIndependently
         imageView.translatesAutoresizingMaskIntoConstraints = false
         imageBackdrop.addSubview(imageView)
 
-        colorSwatch.cornerRadius = 10
+        colorSwatch.cornerRadius = 8
         colorSwatch.tileSize = 8
 
         colorHexLabel.font = .monospacedSystemFont(ofSize: 15, weight: .semibold)
@@ -239,7 +320,7 @@ final class PreviewCard: NSGlassEffectView {
         }
 
         let content = NSView()
-        for view in [textScroll, imageBackdrop, colorContainer, pathContainer, footer] as [NSView] {
+        for view in [textScroll, imageBackdrop, colorContainer, pathContainer, footerDivider, footerLeft, footerRight] as [NSView] {
             view.translatesAutoresizingMaskIntoConstraints = false
             content.addSubview(view)
         }
@@ -267,8 +348,8 @@ final class PreviewCard: NSGlassEffectView {
             colorSwatch.trailingAnchor.constraint(equalTo: colorContainer.trailingAnchor, constant: -Self.imageInset),
             colorSwatch.heightAnchor.constraint(equalToConstant: Self.colorSwatchHeight),
             colorLabels.topAnchor.constraint(equalTo: colorSwatch.bottomAnchor, constant: 10),
-            colorLabels.leadingAnchor.constraint(equalTo: colorContainer.leadingAnchor, constant: 16),
-            colorLabels.trailingAnchor.constraint(lessThanOrEqualTo: colorContainer.trailingAnchor, constant: -16),
+            colorLabels.leadingAnchor.constraint(equalTo: colorContainer.leadingAnchor, constant: 14),
+            colorLabels.trailingAnchor.constraint(lessThanOrEqualTo: colorContainer.trailingAnchor, constant: -14),
 
             pathContainer.topAnchor.constraint(equalTo: content.topAnchor),
             pathContainer.leadingAnchor.constraint(equalTo: content.leadingAnchor),
@@ -286,9 +367,16 @@ final class PreviewCard: NSGlassEffectView {
             pathActionRow.leadingAnchor.constraint(equalTo: pathContainer.leadingAnchor, constant: 16),
             pathActionRow.trailingAnchor.constraint(lessThanOrEqualTo: pathContainer.trailingAnchor, constant: -16),
 
-            footer.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 16),
-            footer.trailingAnchor.constraint(lessThanOrEqualTo: content.trailingAnchor, constant: -16),
-            footer.centerYAnchor.constraint(equalTo: content.bottomAnchor, constant: -Self.footerHeight / 2),
+            footerDivider.leadingAnchor.constraint(equalTo: content.leadingAnchor),
+            footerDivider.trailingAnchor.constraint(equalTo: content.trailingAnchor),
+            footerDivider.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -Self.footerHeight),
+            footerDivider.heightAnchor.constraint(equalToConstant: 0.5),
+
+            footerLeft.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 14),
+            footerLeft.centerYAnchor.constraint(equalTo: content.bottomAnchor, constant: -Self.footerHeight / 2),
+            footerRight.leadingAnchor.constraint(greaterThanOrEqualTo: footerLeft.trailingAnchor, constant: 10),
+            footerRight.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -14),
+            footerRight.centerYAnchor.constraint(equalTo: footerLeft.centerYAnchor),
         ])
         contentView = content
     }
@@ -308,9 +396,14 @@ final class PreviewCard: NSGlassEffectView {
         pathContainer.isHidden = true
         pathIconView.image = nil
 
-        let font = ClipFormat.isCodeLike(text) ? Self.codeFont : Self.font
+        let isCode = ClipFormat.isCodeLike(text)
+        let font = isCode ? Self.codeFont : Self.font
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.lineSpacing = isCode ? Self.codeLineSpacing : Self.proseLineSpacing
         let attributed = NSMutableAttributedString(string: text, attributes: [
-            .font: font, .foregroundColor: NSColor.labelColor,
+            .font: font,
+            .foregroundColor: NSColor.labelColor,
+            .paragraphStyle: paragraph,
         ])
         let trimmed = term.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmed.isEmpty {
@@ -322,17 +415,23 @@ final class PreviewCard: NSGlassEffectView {
         }
         textView.textStorage?.setAttributedString(attributed)
         textView.scroll(.zero)
-        let size = length > Self.characterLimit
-            ? "共 \(length.formatted()) 字，仅显示前 \(Self.characterLimit.formatted()) 字"
-            : "共 \(length.formatted()) 字"
-        footer.stringValue = Self.footerText(sourceApp: sourceApp, usedAt: usedAt, details: [size])
+        let metric: String
+        if length > Self.characterLimit {
+            metric = "共 \(length.formatted()) 字（前 \(Self.characterLimit.formatted())）"
+        } else {
+            let lineCount = Self.lineCount(of: text)
+            metric = lineCount > 1
+                ? "\(lineCount.formatted()) 行 · \(length.formatted()) 字"
+                : "\(length.formatted()) 字"
+        }
+        setFooter(sourceApp: sourceApp, usedAt: usedAt, metric: metric)
 
         let padding = textView.textContainer?.lineFragmentPadding ?? 0
         let textWidth = Self.width - 2 * (Self.textInset.width + padding)
         let textHeight = (text as NSString).boundingRect(
             with: NSSize(width: textWidth, height: .greatestFiniteMagnitude),
             options: [.usesLineFragmentOrigin, .usesFontLeading],
-            attributes: [.font: font]
+            attributes: [.font: font, .paragraphStyle: paragraph]
         ).height
         return min(maxHeight, textHeight.rounded(.up) + 2 * Self.textInset.height + 4 + Self.footerHeight)
     }
@@ -350,7 +449,7 @@ final class PreviewCard: NSGlassEffectView {
 
         let sizeText = "\(Int(size.width))×\(Int(size.height))"
         let bytes = byteCount.formatted(.byteCount(style: .file, allowedUnits: [.kb, .mb], spellsOutZero: false))
-        footer.stringValue = Self.footerText(sourceApp: sourceApp, usedAt: usedAt, details: [sizeText, bytes])
+        setFooter(sourceApp: sourceApp, usedAt: usedAt, metric: "\(sizeText) · \(bytes)")
 
         let maxWidth = Self.width - 2 * Self.imageInset
         let maxImageHeight = maxHeight - Self.footerHeight - 2 * Self.imageInset
@@ -379,7 +478,7 @@ final class PreviewCard: NSGlassEffectView {
             ? color.rgbDescription
             : "\(color.canonicalHex) · \(color.rgbDescription)"
         colorRGBLabel.stringValue = detail
-        footer.stringValue = Self.footerText(sourceApp: sourceApp, usedAt: usedAt, details: [])
+        setFooter(sourceApp: sourceApp, usedAt: usedAt, metric: color.hasAlpha ? "HEX · RGBA" : "HEX · RGB")
         return Self.colorCardHeight
     }
 
@@ -409,6 +508,7 @@ final class PreviewCard: NSGlassEffectView {
         let pathText = resolved.fullPath
         let paragraph = NSMutableParagraphStyle()
         paragraph.lineBreakMode = .byCharWrapping
+        paragraph.lineSpacing = 2
         let attributed = NSMutableAttributedString(string: pathText, attributes: [
             .font: Self.pathDetailFont,
             .foregroundColor: NSColor.secondaryLabelColor,
@@ -425,10 +525,10 @@ final class PreviewCard: NSGlassEffectView {
         pathDetailLabel.attributedStringValue = attributed
         pathOpenButton.title = resolved.actionTitle
         pathOpenButton.toolTip = "\(resolved.actionTitle)（⌘↩）"
-        footer.stringValue = Self.footerText(sourceApp: sourceApp, usedAt: usedAt, details: [])
+        setFooter(sourceApp: sourceApp, usedAt: usedAt, metric: nil)
 
         let maxDetailWidth = Self.width - 32
-        let lineHeight = ceil(Self.pathDetailFont.ascender - Self.pathDetailFont.descender + Self.pathDetailFont.leading)
+        let lineHeight = ceil(Self.pathDetailFont.ascender - Self.pathDetailFont.descender + Self.pathDetailFont.leading + paragraph.lineSpacing)
         let measuredDetailHeight = attributed.boundingRect(
             with: NSSize(width: maxDetailWidth, height: .greatestFiniteMagnitude),
             options: [.usesLineFragmentOrigin, .usesFontLeading]
@@ -461,14 +561,23 @@ final class PreviewCard: NSGlassEffectView {
         return true
     }
 
-    private static func footerText(sourceApp: String?, usedAt: Date, details: [String]) -> String {
-        var parts: [String] = []
+    private func setFooter(sourceApp: String?, usedAt: Date, metric: String?) {
+        var leftParts: [String] = []
         if let sourceApp, !sourceApp.isEmpty {
-            parts.append("来自 \(sourceApp)")
+            leftParts.append(sourceApp)
         }
-        // Relative ("3分钟前", "昨天") keeps the line short enough for the card width.
-        parts.append("复制于 \(usedAt.formatted(.relative(presentation: .named)))")
-        parts.append(contentsOf: details)
-        return parts.joined(separator: " · ")
+        leftParts.append(usedAt.formatted(.relative(presentation: .named)))
+        footerLeft.stringValue = leftParts.joined(separator: " · ")
+        footerRight.stringValue = metric ?? ""
+        footerRight.isHidden = metric == nil
+    }
+
+    private static func lineCount(of text: String) -> Int {
+        guard !text.isEmpty else { return 0 }
+        var lines = 1
+        for byte in text.utf8 where byte == 0x0A {
+            lines += 1
+        }
+        return lines
     }
 }

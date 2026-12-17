@@ -104,13 +104,138 @@ private final class MarginView: NSView {
     }
 }
 
+/// Rounded translucent strip for mode bars and permission warnings, adapting to Light/Dark appearance.
+private final class TintedStripView: NSView {
+    private let tint: NSColor
+    private let cornerRadius: CGFloat = 9
+
+    init(tint: NSColor) {
+        self.tint = tint
+        super.init(frame: .zero)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        let highContrast = NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
+        let fillAlpha: CGFloat = isDark ? (highContrast ? 0.24 : 0.16) : (highContrast ? 0.20 : 0.13)
+        let strokeAlpha: CGFloat = isDark ? (highContrast ? 0.44 : 0.28) : (highContrast ? 0.38 : 0.24)
+
+        let path = NSBezierPath(roundedRect: bounds, xRadius: cornerRadius, yRadius: cornerRadius)
+        tint.withAlphaComponent(fillAlpha).setFill()
+        path.fill()
+
+        let strokeRect = bounds.insetBy(dx: 0.5, dy: 0.5)
+        let strokePath = NSBezierPath(
+            roundedRect: strokeRect,
+            xRadius: max(cornerRadius - 0.5, 0),
+            yRadius: max(cornerRadius - 0.5, 0)
+        )
+        strokePath.lineWidth = 1
+        tint.withAlphaComponent(strokeAlpha).setStroke()
+        strokePath.stroke()
+    }
+}
+
+/// Compact keycap badge drawn behind shortcut symbols in the panel footer.
+private final class KeycapBadgeView: NSView {
+    private let label = NSTextField(labelWithString: "")
+
+    var text: String {
+        get { label.stringValue }
+        set { label.stringValue = newValue }
+    }
+
+    init(_ text: String) {
+        super.init(frame: .zero)
+        label.stringValue = text
+        label.font = .monospacedSystemFont(ofSize: 10, weight: .medium)
+        label.textColor = .secondaryLabelColor
+        label.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(label)
+        NSLayoutConstraint.activate([
+            label.topAnchor.constraint(equalTo: topAnchor, constant: 1),
+            label.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -1),
+            label.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 4),
+            label.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -4),
+        ])
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        let fill = isDark ? NSColor.white.withAlphaComponent(0.11) : NSColor.black.withAlphaComponent(0.065)
+        let path = NSBezierPath(roundedRect: bounds, xRadius: 4, yRadius: 4)
+        fill.setFill()
+        path.fill()
+    }
+}
+
+/// Keycap + verb hint pair shown in the panel footer.
+private final class FooterHintItem: NSStackView {
+    private let keycap: KeycapBadgeView
+    private let verbLabel = NSTextField(labelWithString: "")
+
+    init(key: String, verb: String) {
+        keycap = KeycapBadgeView(key)
+        super.init(frame: .zero)
+        orientation = .horizontal
+        alignment = .centerY
+        spacing = 4
+
+        verbLabel.stringValue = verb
+        verbLabel.font = .systemFont(ofSize: 10.5)
+        verbLabel.textColor = .secondaryLabelColor
+
+        addArrangedSubview(keycap)
+        addArrangedSubview(verbLabel)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
+
+    func update(key: String, verb: String) {
+        keycap.text = key
+        verbLabel.stringValue = verb
+    }
+}
+
+/// Subtle pill grip indicating the bottom strip can be dragged to resize the panel height.
+private final class ResizeGripView: NSView {
+    var isHovered = false {
+        didSet {
+            if isHovered != oldValue {
+                needsDisplay = true
+            }
+        }
+    }
+
+    override var intrinsicContentSize: NSSize {
+        NSSize(width: 28, height: 3)
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        let alpha: CGFloat = isHovered ? 0.42 : (isDark ? 0.24 : 0.20)
+        let base: NSColor = isDark ? .white : .black
+        let path = NSBezierPath(roundedRect: bounds, xRadius: bounds.height / 2, yRadius: bounds.height / 2)
+        base.withAlphaComponent(alpha).setFill()
+        path.fill()
+    }
+}
+
 /// Bottom strip of the list card. Dragging it sets the list height.
 private final class ResizeHandle: NSView {
     /// Called with the mouse position in screen coordinates while dragging.
     var onDrag: ((NSPoint) -> Void)?
     var onDragEnd: (() -> Void)?
+    let gripView = ResizeGripView()
 
-    /// The hint label inside the strip must not take the drag.
+    /// Hint labels inside the strip must not take the drag.
     override func hitTest(_ point: NSPoint) -> NSView? {
         super.hitTest(point) == nil ? nil : self
     }
@@ -128,7 +253,12 @@ private final class ResizeHandle: NSView {
         NSCursor.frameResize(position: .bottom, directions: .all).set()
     }
 
+    override func mouseEntered(with event: NSEvent) {
+        gripView.isHovered = true
+    }
+
     override func mouseExited(with event: NSEvent) {
+        gripView.isHovered = false
         NSCursor.arrow.set()
     }
 
@@ -140,6 +270,62 @@ private final class ResizeHandle: NSView {
 
     override func mouseUp(with event: NSEvent) {
         onDragEnd?()
+    }
+}
+
+/// Header icon button with subtle hover fill in non-activating panels.
+private final class HeaderIconButton: NSButton {
+    var baseTintColor: NSColor = .secondaryLabelColor {
+        didSet { updateAppearance() }
+    }
+    var hoverTintColor: NSColor = .labelColor {
+        didSet { updateAppearance() }
+    }
+    private var isHovered = false {
+        didSet { updateAppearance() }
+    }
+
+    init() {
+        super.init(frame: .zero)
+        isBordered = false
+        imagePosition = .imageOnly
+        refusesFirstResponder = true
+        wantsLayer = true
+        layer?.cornerRadius = 6
+        updateAppearance()
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
+
+    func resetHover() {
+        isHovered = false
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        for area in trackingAreas {
+            removeTrackingArea(area)
+        }
+        addTrackingArea(NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect], owner: self))
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        isHovered = true
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        isHovered = false
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        updateAppearance()
+    }
+
+    private func updateAppearance() {
+        contentTintColor = isHovered ? hoverTintColor : baseTintColor
+        layer?.backgroundColor = isHovered ? NSColor.labelColor.withAlphaComponent(0.07).cgColor : nil
     }
 }
 
@@ -241,27 +427,31 @@ private final class ClipRowView: NSTableRowView {
 private final class ClipCellView: NSTableCellView {
     static let identifier = NSUserInterfaceItemIdentifier("ClipCell")
     static let font = NSFont.systemFont(ofSize: NSFont.systemFontSize)
+    static let emphasizedMatchFont = NSFont.systemFont(ofSize: NSFont.systemFontSize, weight: .semibold)
     static let linkTitleFont = NSFont.systemFont(ofSize: 12)
+    static let emphasizedLinkTitleMatchFont = NSFont.systemFont(ofSize: 12, weight: .semibold)
     static let subtitleFont = NSFont.monospacedDigitSystemFont(ofSize: NSFont.smallSystemFontSize, weight: .regular)
     /// Non-vibrant dynamic colors keep unselected rows off Liquid Glass's vibrant compositor,
     /// matching how the dimmed link suffix renders across every row rather than only the selection.
     private static let subtitleColor = NSColor(name: nil) { appearance in
         let base: NSColor = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? .white : .black
-        return base.withAlphaComponent(0.35)
+        let highContrast = NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
+        return base.withAlphaComponent(highContrast ? 0.68 : 0.50)
     }
     private static let emphasizedSubtitleColor = NSColor(name: nil) { _ in
-        NSColor.alternateSelectedControlTextColor.withAlphaComponent(0.5)
+        let highContrast = NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
+        return NSColor.alternateSelectedControlTextColor.withAlphaComponent(highContrast ? 0.90 : 0.76)
     }
-    /// A translucent highlighter; weaker on selected rows so it doesn't muddy the selection color.
-    static let matchColor = NSColor.systemYellow.withAlphaComponent(0.4)
-    static let emphasizedMatchColor = NSColor.systemYellow.withAlphaComponent(0.2)
+    /// Warm yellow highlighter on unselected rows; crisp translucent white + semibold on accent selection.
+    static let matchColor = NSColor.systemYellow.withAlphaComponent(0.38)
+    static let emphasizedMatchColor = NSColor.white.withAlphaComponent(0.26)
     /// Space between the cell edge and the label's drawn text, measured from the laid-out cell.
     static let textPadding: CGFloat = 4
     static let spacing: CGFloat = 8
     static let subtitleSpacing: CGFloat = 2
     static let accessoryFont = NSFont.monospacedDigitSystemFont(ofSize: NSFont.systemFontSize, weight: .regular)
     static let sourceIconSize = AppIconCache.size
-    static let openButtonSize = CGSize(width: 20, height: 16)
+    static let openButtonSize = CGSize(width: 22, height: 18)
     static let colorSwatchSize: CGFloat = 20
     /// Gap between the row edge and the thumbnail.
     static let imageInset: CGFloat = 4
@@ -289,7 +479,7 @@ private final class ClipCellView: NSTableCellView {
     private let metaRow: NSStackView
     private let accessoryLabel = NSTextField(labelWithString: "")
     private let colorSwatchView = ColorSwatchView()
-    private let thumbnailView = NSImageView()
+    private let thumbnailView = BorderedImageView()
     private var isFallbackIcon = false
 
     init() {
@@ -353,10 +543,8 @@ private final class ClipCellView: NSTableCellView {
         colorSwatchView.tileSize = 4
         colorSwatchView.isHidden = true
 
+        thumbnailView.cornerRadius = 6
         thumbnailView.imageScaling = .scaleAxesIndependently
-        thumbnailView.wantsLayer = true
-        thumbnailView.layer?.cornerRadius = 6
-        thumbnailView.layer?.masksToBounds = true
 
         // Hidden views are detached from the stack, so rows without a swatch or thumbnail end with the text.
         let stack = NSStackView(views: [sourceIconView, textStack, accessoryLabel, colorSwatchView, thumbnailView])
@@ -398,13 +586,16 @@ private final class ClipCellView: NSTableCellView {
         }
         for match in text.matches {
             result.addAttribute(.backgroundColor, value: highlight, range: match)
+            if emphasized {
+                result.addAttribute(.font, value: emphasizedMatchFont, range: match)
+            }
         }
         return result
     }
 
     static func attributedLinkTitle(_ text: RowText, emphasized: Bool) -> NSAttributedString {
         let color: NSColor = emphasized
-            ? NSColor.alternateSelectedControlTextColor.withAlphaComponent(0.75)
+            ? NSColor.alternateSelectedControlTextColor.withAlphaComponent(0.78)
             : .secondaryLabelColor
         let highlight = emphasized ? emphasizedMatchColor : matchColor
         let paragraph = NSMutableParagraphStyle()
@@ -414,6 +605,9 @@ private final class ClipCellView: NSTableCellView {
         ])
         for match in text.matches {
             result.addAttribute(.backgroundColor, value: highlight, range: match)
+            if emphasized {
+                result.addAttribute(.font, value: emphasizedLinkTitleMatchFont, range: match)
+            }
         }
         return result
     }
@@ -469,6 +663,7 @@ private final class ClipCellView: NSTableCellView {
         colorSwatchView.isEmphasized = emphasized
         colorSwatchView.isHidden = color == nil
         thumbnailView.image = thumbnail
+        thumbnailView.isEmphasized = emphasized
         thumbnailView.isHidden = thumbnail == nil
         accessoryLabel.stringValue = accessory ?? ""
         accessoryLabel.isHidden = accessory == nil
@@ -497,12 +692,13 @@ private final class ClipCellView: NSTableCellView {
         colorSwatchView.isEmphasized = false
         colorSwatchView.isHidden = true
         thumbnailView.image = nil
+        thumbnailView.isEmphasized = false
         thumbnailView.isHidden = true
         accessoryLabel.stringValue = ""
         accessoryLabel.isHidden = true
     }
 
-    /// The attributed text, link title, subtitle, fallback icon, action button, and swatch border carry their own colors,
+    /// The attributed text, link title, subtitle, fallback icon, action button, swatch, and thumbnail border carry their own colors,
     /// and accessory sits inside a stack view where labels do not update automatically.
     override var backgroundStyle: NSView.BackgroundStyle {
         didSet {
@@ -511,6 +707,7 @@ private final class ClipCellView: NSTableCellView {
             updateSourceIconTint()
             openButton.isEmphasized = emphasized
             colorSwatchView.isEmphasized = emphasized
+            thumbnailView.isEmphasized = emphasized
             accessoryLabel.cell?.backgroundStyle = backgroundStyle
             textField?.attributedStringValue = Self.attributedText(text, emphasized: emphasized)
             if let linkTitle {
@@ -545,8 +742,10 @@ final class PanelController: NSObject {
     private static let minVisibleRows = 3
     private static let listHeightKey = "PanelListHeight"
     private static let searchHeight: CGFloat = 44
-    private static let footerHeight: CGFloat = 26
-    private static let bannerHeight: CGFloat = 30
+    private static let footerHeight: CGFloat = 34
+    private static let bannerStripHeight: CGFloat = 32
+    private static let trashBarHeight: CGFloat = 32
+    private static let emptyListHeight: CGFloat = 152
     /// Space the inset table style adds above and below the rows.
     private static let tableInsets: CGFloat = 20
     private static let pageSize = 50
@@ -558,14 +757,29 @@ final class PanelController: NSObject {
     private let localPaths = LocalPathCache()
     private let onPaste: (ClipContent) -> Void
     private let onOpenSettings: () -> Void
+    private let onEmptyTrash: () -> Void
     private let panel: ClipPanel
     private let listCard = NSGlassEffectView()
     private let previewCard = PreviewCard()
+    private let searchIconView = NSImageView()
     private let searchField = NSTextField()
-    private let trashButton = NSButton()
+    private let clearSearchButton = HeaderIconButton()
+    private let trashButton = HeaderIconButton()
+    private let headerDivider = HairlineView()
+    private let topStripsStack = NSStackView()
+    private let trashBar = TintedStripView(tint: .controlAccentColor)
+    private let trashEmptyButton = NSButton()
     private let tableView = NSTableView()
-    private let emptyLabel = NSTextField(labelWithString: "")
-    private let hintLabel = NSTextField(labelWithString: "")
+    private let emptyStateView = NSStackView()
+    private let emptyIconView = NSImageView()
+    private let emptyTitleLabel = NSTextField(labelWithString: "")
+    private let emptySubtitleLabel = NSTextField(wrappingLabelWithString: "")
+    private let emptyClearButton = NSButton()
+    private let footerDivider = HairlineView()
+    private let primaryHint = FooterHintItem(key: "↩", verb: "粘贴")
+    private let openHint = FooterHintItem(key: "⌘↩", verb: "打开链接")
+    private let deleteHint = FooterHintItem(key: "⌘⌫", verb: "删除")
+    private let listToggleHint = FooterHintItem(key: "⌘T", verb: "回收站")
     private let resizeHandle = ResizeHandle()
     /// Missing permission notice under the search field, created the first time it is needed.
     private var banner: (view: NSView, label: NSTextField)?
@@ -598,12 +812,14 @@ final class PanelController: NSObject {
         store: ClipStore,
         thumbnails: ThumbnailCache,
         onPaste: @escaping (ClipContent) -> Void,
-        onOpenSettings: @escaping () -> Void
+        onOpenSettings: @escaping () -> Void,
+        onEmptyTrash: @escaping () -> Void
     ) {
         self.store = store
         self.thumbnails = thumbnails
         self.onPaste = onPaste
         self.onOpenSettings = onOpenSettings
+        self.onEmptyTrash = onEmptyTrash
         panel = ClipPanel(
             contentRect: .zero,
             styleMask: [.nonactivatingPanel, .borderless],
@@ -625,6 +841,9 @@ final class PanelController: NSObject {
         list = .history
         query = ""
         searchField.stringValue = ""
+        clearSearchButton.isHidden = true
+        clearSearchButton.resetHover()
+        trashButton.resetHover()
         showsShortcutHints = false
         commandWasDown = NSEvent.modifierFlags.contains(.command)
         updateListAppearance()
@@ -643,6 +862,9 @@ final class PanelController: NSObject {
     func hide() {
         panel.cancelDrag()
         lastClickedRow = nil
+        clearSearchButton.resetHover()
+        trashButton.resetHover()
+        resizeHandle.gripView.isHovered = false
         panel.orderOut(nil)
         thumbnails.reset()
         store.clearThumbnails()
@@ -686,20 +908,94 @@ final class PanelController: NSObject {
         panel.onDrag = { [weak self] mouse in self?.dragPanel(to: mouse) }
         panel.onDragEnd = { [weak self] in self?.endDraggingPanel() }
 
+        let headerSymbolConfig = NSImage.SymbolConfiguration(pointSize: 13.5, weight: .medium)
+        searchIconView.image = NSImage(systemSymbolName: "magnifyingglass", accessibilityDescription: nil)?
+            .withSymbolConfiguration(headerSymbolConfig)
+        searchIconView.contentTintColor = .secondaryLabelColor
+        searchIconView.setContentHuggingPriority(.required, for: .horizontal)
+        searchIconView.setContentCompressionResistancePriority(.required, for: .horizontal)
+
         searchField.isBordered = false
         searchField.drawsBackground = false
         searchField.focusRingType = .none
-        searchField.font = .systemFont(ofSize: 16)
+        searchField.font = .systemFont(ofSize: 15.5)
         searchField.cell?.isScrollable = true
         searchField.cell?.wraps = false
         searchField.delegate = self
 
-        trashButton.isBordered = false
-        trashButton.refusesFirstResponder = true
-        trashButton.imagePosition = .imageOnly
+        let clearSymbolConfig = NSImage.SymbolConfiguration(pointSize: 13, weight: .regular)
+        clearSearchButton.image = NSImage(systemSymbolName: "xmark.circle.fill", accessibilityDescription: "清除搜索")?
+            .withSymbolConfiguration(clearSymbolConfig)
+        clearSearchButton.baseTintColor = .tertiaryLabelColor
+        clearSearchButton.hoverTintColor = .secondaryLabelColor
+        clearSearchButton.target = self
+        clearSearchButton.action = #selector(clearSearchClicked)
+        clearSearchButton.toolTip = "清除搜索"
+        clearSearchButton.setAccessibilityLabel("清除搜索")
+        clearSearchButton.isHidden = true
+
         trashButton.target = self
         trashButton.action = #selector(toggleList)
         trashButton.toolTip = "回收站（⌘T）"
+        trashButton.setAccessibilityLabel("切换回收站")
+
+        let headerTrailing = NSStackView(views: [clearSearchButton, trashButton])
+        headerTrailing.orientation = .horizontal
+        headerTrailing.alignment = .centerY
+        headerTrailing.spacing = 4
+        headerTrailing.setHuggingPriority(.required, for: .horizontal)
+        headerTrailing.setContentCompressionResistancePriority(.required, for: .horizontal)
+
+        let trashBarLabel = NSTextField(labelWithString: "")
+        let trashTitle = NSMutableAttributedString(
+            string: "回收站",
+            attributes: [
+                .font: NSFont.systemFont(ofSize: 11.5, weight: .semibold),
+                .foregroundColor: NSColor.labelColor,
+            ]
+        )
+        trashTitle.append(NSAttributedString(
+            string: " · 30 天后自动清除",
+            attributes: [
+                .font: NSFont.systemFont(ofSize: 11.5, weight: .regular),
+                .foregroundColor: NSColor.secondaryLabelColor,
+            ]
+        ))
+        trashBarLabel.attributedStringValue = trashTitle
+        trashBarLabel.lineBreakMode = .byTruncatingTail
+        trashBarLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        trashBarLabel.setContentHuggingPriority(.defaultLow - 1, for: .horizontal)
+
+        trashEmptyButton.title = "清空…"
+        trashEmptyButton.bezelStyle = .push
+        trashEmptyButton.controlSize = .small
+        trashEmptyButton.refusesFirstResponder = true
+        trashEmptyButton.target = self
+        trashEmptyButton.action = #selector(emptyTrashClicked)
+        trashEmptyButton.setAccessibilityLabel("清空回收站")
+        trashEmptyButton.setContentHuggingPriority(.required, for: .horizontal)
+        trashEmptyButton.setContentCompressionResistancePriority(.required, for: .horizontal)
+
+        let trashBarRow = NSStackView(views: [trashBarLabel, trashEmptyButton])
+        trashBarRow.orientation = .horizontal
+        trashBarRow.alignment = .centerY
+        trashBarRow.spacing = 8
+        trashBarRow.translatesAutoresizingMaskIntoConstraints = false
+        trashBar.addSubview(trashBarRow)
+        trashBar.isHidden = true
+        NSLayoutConstraint.activate([
+            trashBar.heightAnchor.constraint(equalToConstant: Self.trashBarHeight),
+            trashBarRow.leadingAnchor.constraint(equalTo: trashBar.leadingAnchor, constant: 10),
+            trashBarRow.trailingAnchor.constraint(equalTo: trashBar.trailingAnchor, constant: -8),
+            trashBarRow.centerYAnchor.constraint(equalTo: trashBar.centerYAnchor),
+        ])
+
+        topStripsStack.orientation = .vertical
+        topStripsStack.alignment = .leading
+        topStripsStack.spacing = 6
+        topStripsStack.edgeInsets = NSEdgeInsets(top: 8, left: 10, bottom: 2, right: 10)
+        topStripsStack.addArrangedSubview(trashBar)
+        topStripsStack.isHidden = true
 
         let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("clip"))
         tableView.addTableColumn(column)
@@ -724,41 +1020,113 @@ final class PanelController: NSObject {
             name: NSView.boundsDidChangeNotification, object: scrollView.contentView
         )
 
-        emptyLabel.textColor = .secondaryLabelColor
-        emptyLabel.alignment = .center
+        emptyIconView.contentTintColor = .tertiaryLabelColor
+        emptyIconView.imageScaling = .scaleProportionallyDown
 
-        hintLabel.textColor = .tertiaryLabelColor
-        hintLabel.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
-        hintLabel.lineBreakMode = .byTruncatingTail
-        hintLabel.translatesAutoresizingMaskIntoConstraints = false
-        resizeHandle.addSubview(hintLabel)
+        emptyTitleLabel.font = .systemFont(ofSize: 13, weight: .medium)
+        emptyTitleLabel.textColor = .labelColor
+        emptyTitleLabel.alignment = .center
+        emptyTitleLabel.lineBreakMode = .byTruncatingMiddle
+        emptyTitleLabel.maximumNumberOfLines = 1
+
+        emptySubtitleLabel.font = .systemFont(ofSize: 11.5)
+        emptySubtitleLabel.textColor = .secondaryLabelColor
+        emptySubtitleLabel.alignment = .center
+        emptySubtitleLabel.maximumNumberOfLines = 2
+        emptySubtitleLabel.preferredMaxLayoutWidth = 280
+
+        emptyClearButton.title = "清除搜索"
+        emptyClearButton.bezelStyle = .push
+        emptyClearButton.controlSize = .small
+        emptyClearButton.refusesFirstResponder = true
+        emptyClearButton.target = self
+        emptyClearButton.action = #selector(clearSearchClicked)
+        emptyClearButton.isHidden = true
+
+        emptyStateView.orientation = .vertical
+        emptyStateView.alignment = .centerX
+        emptyStateView.spacing = 5
+        emptyStateView.addArrangedSubview(emptyIconView)
+        emptyStateView.addArrangedSubview(emptyTitleLabel)
+        emptyStateView.addArrangedSubview(emptySubtitleLabel)
+        emptyStateView.addArrangedSubview(emptyClearButton)
+        emptyStateView.setCustomSpacing(7, after: emptyIconView)
+        emptyStateView.setCustomSpacing(10, after: emptySubtitleLabel)
+        emptyStateView.isHidden = true
+
+        openHint.isHidden = true
+        let leftHints = NSStackView(views: [primaryHint, openHint, deleteHint])
+        leftHints.orientation = .horizontal
+        leftHints.alignment = .centerY
+        leftHints.spacing = 10
+        leftHints.translatesAutoresizingMaskIntoConstraints = false
+        listToggleHint.translatesAutoresizingMaskIntoConstraints = false
+        resizeHandle.gripView.translatesAutoresizingMaskIntoConstraints = false
+        resizeHandle.addSubview(leftHints)
+        resizeHandle.addSubview(listToggleHint)
+        resizeHandle.addSubview(resizeHandle.gripView)
         resizeHandle.toolTip = "拖动调整高度"
         resizeHandle.onDrag = { [weak self] mouse in self?.resizeList(bottom: mouse.y) }
         resizeHandle.onDragEnd = { [weak self] in self?.finishResizing() }
 
         let content = NSView()
-        for view in [searchField, trashButton, scrollView, emptyLabel, resizeHandle] as [NSView] {
+        for view in [searchIconView, searchField, headerTrailing, headerDivider, topStripsStack, scrollView, emptyStateView, footerDivider, resizeHandle] as [NSView] {
             view.translatesAutoresizingMaskIntoConstraints = false
             content.addSubview(view)
         }
-        let listTop = scrollView.topAnchor.constraint(equalTo: content.topAnchor, constant: Self.searchHeight)
+        let listTop = scrollView.topAnchor.constraint(equalTo: content.topAnchor, constant: Self.searchHeight + 0.5)
         listTopConstraint = listTop
         NSLayoutConstraint.activate([
-            searchField.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 16),
-            searchField.trailingAnchor.constraint(equalTo: trashButton.leadingAnchor, constant: -8),
-            searchField.centerYAnchor.constraint(equalTo: content.topAnchor, constant: Self.searchHeight / 2),
-            trashButton.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -14),
-            trashButton.centerYAnchor.constraint(equalTo: searchField.centerYAnchor),
-            trashButton.widthAnchor.constraint(equalToConstant: 20),
+            searchIconView.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 14),
+            searchIconView.centerYAnchor.constraint(equalTo: content.topAnchor, constant: Self.searchHeight / 2),
+            searchIconView.widthAnchor.constraint(equalToConstant: 16),
+            searchIconView.heightAnchor.constraint(equalToConstant: 16),
+
+            searchField.leadingAnchor.constraint(equalTo: searchIconView.trailingAnchor, constant: 7),
+            searchField.trailingAnchor.constraint(equalTo: headerTrailing.leadingAnchor, constant: -6),
+            searchField.centerYAnchor.constraint(equalTo: searchIconView.centerYAnchor),
+
+            clearSearchButton.widthAnchor.constraint(equalToConstant: 22),
+            clearSearchButton.heightAnchor.constraint(equalToConstant: 22),
+            trashButton.widthAnchor.constraint(equalToConstant: 24),
+            trashButton.heightAnchor.constraint(equalToConstant: 24),
+            headerTrailing.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -12),
+            headerTrailing.centerYAnchor.constraint(equalTo: searchIconView.centerYAnchor),
+
+            headerDivider.topAnchor.constraint(equalTo: content.topAnchor, constant: Self.searchHeight),
+            headerDivider.leadingAnchor.constraint(equalTo: content.leadingAnchor),
+            headerDivider.trailingAnchor.constraint(equalTo: content.trailingAnchor),
+            headerDivider.heightAnchor.constraint(equalToConstant: 0.5),
+
+            topStripsStack.topAnchor.constraint(equalTo: headerDivider.bottomAnchor),
+            topStripsStack.leadingAnchor.constraint(equalTo: content.leadingAnchor),
+            topStripsStack.trailingAnchor.constraint(equalTo: content.trailingAnchor),
+            trashBar.widthAnchor.constraint(equalToConstant: Self.width - 20),
+
             listTop,
             scrollView.leadingAnchor.constraint(equalTo: content.leadingAnchor),
             scrollView.trailingAnchor.constraint(equalTo: content.trailingAnchor),
             scrollView.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -Self.footerHeight),
-            emptyLabel.centerXAnchor.constraint(equalTo: scrollView.centerXAnchor),
-            emptyLabel.centerYAnchor.constraint(equalTo: scrollView.centerYAnchor),
-            hintLabel.leadingAnchor.constraint(equalTo: resizeHandle.leadingAnchor, constant: 16),
-            hintLabel.trailingAnchor.constraint(lessThanOrEqualTo: resizeHandle.trailingAnchor, constant: -16),
-            hintLabel.centerYAnchor.constraint(equalTo: resizeHandle.centerYAnchor),
+
+            emptyIconView.widthAnchor.constraint(equalToConstant: 26),
+            emptyIconView.heightAnchor.constraint(equalToConstant: 26),
+            emptyTitleLabel.widthAnchor.constraint(lessThanOrEqualToConstant: Self.width - 48),
+            emptyStateView.centerXAnchor.constraint(equalTo: scrollView.centerXAnchor),
+            emptyStateView.centerYAnchor.constraint(equalTo: scrollView.centerYAnchor),
+
+            footerDivider.leadingAnchor.constraint(equalTo: content.leadingAnchor),
+            footerDivider.trailingAnchor.constraint(equalTo: content.trailingAnchor),
+            footerDivider.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -Self.footerHeight),
+            footerDivider.heightAnchor.constraint(equalToConstant: 0.5),
+
+            leftHints.leadingAnchor.constraint(equalTo: resizeHandle.leadingAnchor, constant: 14),
+            leftHints.topAnchor.constraint(equalTo: resizeHandle.topAnchor, constant: 6),
+            listToggleHint.leadingAnchor.constraint(greaterThanOrEqualTo: leftHints.trailingAnchor, constant: 8),
+            listToggleHint.trailingAnchor.constraint(equalTo: resizeHandle.trailingAnchor, constant: -14),
+            listToggleHint.centerYAnchor.constraint(equalTo: leftHints.centerYAnchor),
+            resizeHandle.gripView.centerXAnchor.constraint(equalTo: resizeHandle.centerXAnchor),
+            resizeHandle.gripView.bottomAnchor.constraint(equalTo: resizeHandle.bottomAnchor, constant: -4),
+
             resizeHandle.leadingAnchor.constraint(equalTo: content.leadingAnchor),
             resizeHandle.trailingAnchor.constraint(equalTo: content.trailingAnchor),
             resizeHandle.bottomAnchor.constraint(equalTo: content.bottomAnchor),
@@ -1015,18 +1383,67 @@ final class PanelController: NSObject {
         }
         isReloading = false
 
-        emptyLabel.isHidden = rowCount > 0
-        emptyLabel.stringValue = !query.isEmpty ? "没有匹配的记录" : list == .history ? "暂无记录" : "回收站为空"
+        clearSearchButton.isHidden = query.isEmpty
+        if list == .trash {
+            let totalTrashCount = query.isEmpty
+                ? rowCount
+                : (logged("Count trash") { try store.count(in: .trash, matching: "") } ?? rowCount)
+            trashEmptyButton.isEnabled = totalTrashCount > 0
+        }
+        updateEmptyState()
         updateCardFrame()
         updatePreview()
     }
 
+    private func updateEmptyState() {
+        emptyStateView.isHidden = rowCount > 0
+        guard rowCount == 0 else { return }
+        let symbolConfig = NSImage.SymbolConfiguration(pointSize: 22, weight: .light)
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty {
+            emptyIconView.image = NSImage(systemSymbolName: "magnifyingglass", accessibilityDescription: nil)?
+                .withSymbolConfiguration(symbolConfig)
+            emptyTitleLabel.stringValue = "没有匹配“\(trimmed)”的记录"
+            emptySubtitleLabel.stringValue = list == .history
+                ? "换个关键词试试，或清除搜索返回全部历史"
+                : "换个关键词试试，或清除搜索查看回收站"
+            emptyClearButton.isHidden = false
+        } else if list == .history {
+            emptyIconView.image = NSImage(systemSymbolName: "doc.on.clipboard", accessibilityDescription: nil)?
+                .withSymbolConfiguration(symbolConfig)
+            emptyTitleLabel.stringValue = "暂无剪贴板记录"
+            emptySubtitleLabel.stringValue = "复制文本或图片后会自动出现在这里"
+            emptyClearButton.isHidden = true
+        } else {
+            emptyIconView.image = NSImage(systemSymbolName: "trash", accessibilityDescription: nil)?
+                .withSymbolConfiguration(symbolConfig)
+            emptyTitleLabel.stringValue = "回收站为空"
+            emptySubtitleLabel.stringValue = "删除的记录会保留 30 天，到期后自动清除"
+            emptyClearButton.isHidden = true
+        }
+    }
+
     /// Card height outside the row area.
     private var chromeHeight: CGFloat {
-        Self.searchHeight + (isBannerVisible ? Self.bannerHeight : 0) + Self.footerHeight
+        Self.searchHeight + 0.5 + topStripsHeight + Self.footerHeight
     }
 
     private var isBannerVisible: Bool { banner?.view.isHidden == false }
+
+    private var isTrashBarVisible: Bool { !trashBar.isHidden }
+
+    private var topStripsHeight: CGFloat {
+        let count = (isBannerVisible ? 1 : 0) + (isTrashBarVisible ? 1 : 0)
+        guard count > 0 else { return 0 }
+        let itemsHeight = (isBannerVisible ? Self.bannerStripHeight : 0) + (isTrashBarVisible ? Self.trashBarHeight : 0)
+        return 8 + itemsHeight + CGFloat(count - 1) * 6 + 2
+    }
+
+    private func updateTopStripsLayout() {
+        let hasStrip = isBannerVisible || isTrashBarVisible
+        topStripsStack.isHidden = !hasStrip
+        listTopConstraint?.constant = Self.searchHeight + 0.5 + topStripsHeight
+    }
 
     private var baseRowHeight: CGFloat {
         list == .history ? Self.historyRowHeight : Self.trashRowHeight
@@ -1062,7 +1479,10 @@ final class PanelController: NSObject {
     /// and the whole card on screen.
     private func updateCardFrame() {
         let maxHeight = draggedListHeight ?? defaultListHeight
-        let height = min(chromeHeight + min(listHeight(rows: max(rowCount, 1), upTo: maxHeight), maxHeight), visibleFrame.height)
+        let contentHeight = rowCount == 0
+            ? Self.emptyListHeight
+            : min(listHeight(rows: rowCount, upTo: maxHeight), maxHeight)
+        let height = min(chromeHeight + contentHeight, visibleFrame.height)
         var card = NSRect(x: cardFrame.minX, y: cardFrame.maxY - height, width: Self.width, height: height)
         card.origin.x = min(max(card.minX, visibleFrame.minX), visibleFrame.maxX - card.width)
         card.origin.y = min(max(card.minY, visibleFrame.minY), visibleFrame.maxY - card.height)
@@ -1276,27 +1696,36 @@ final class PanelController: NSObject {
 
     private func updateListAppearance() {
         let inTrash = list == .trash
-        trashButton.image = NSImage(systemSymbolName: inTrash ? "trash.fill" : "trash", accessibilityDescription: "回收站")
-        trashButton.contentTintColor = inTrash ? .controlAccentColor : .secondaryLabelColor
+        let symbolConfig = NSImage.SymbolConfiguration(pointSize: 13.5, weight: .regular)
+        trashButton.image = NSImage(systemSymbolName: inTrash ? "trash.fill" : "trash", accessibilityDescription: "回收站")?
+            .withSymbolConfiguration(symbolConfig)
+        trashButton.baseTintColor = inTrash ? .controlAccentColor : .secondaryLabelColor
+        trashButton.hoverTintColor = inTrash ? .controlAccentColor : .labelColor
+        trashButton.toolTip = inTrash ? "返回历史（⌘T）" : "回收站（⌘T）"
         searchField.placeholderString = inTrash ? "搜索回收站" : "搜索"
+        searchField.setAccessibilityLabel(inTrash ? "搜索回收站" : "搜索剪贴板历史")
+        trashBar.isHidden = !inTrash
+        updateTopStripsLayout()
         updateHintLabel(for: clip(at: tableView.selectedRow))
     }
 
     private func updateHintLabel(for selectedClip: Clip?) {
-        let openHint = selectedClip.flatMap(openAction(for:))?.shortHint
+        let openActionTitle = selectedClip.flatMap(openAction(for:))?.shortHint
         switch list {
         case .history:
-            if let openHint {
-                hintLabel.stringValue = "↩ 粘贴 · ⌘↩ \(openHint) · ⌘1–9 · ⌘⌫ 删除 · ⌘T 回收站"
-            } else {
-                hintLabel.stringValue = "↩ 粘贴 · ⌘1–9 快速粘贴 · ⌘⌫ 删除 · ⌘T 回收站"
-            }
+            primaryHint.update(key: "↩", verb: "粘贴")
+            deleteHint.update(key: "⌘⌫", verb: "删除")
+            listToggleHint.update(key: "⌘T", verb: "回收站")
         case .trash:
-            if let openHint {
-                hintLabel.stringValue = "↩ 恢复 · ⌘↩ \(openHint) · ⌘⌫ 永久删除 · ⌘T 返回历史"
-            } else {
-                hintLabel.stringValue = "↩ 恢复 · ⌘⌫ 永久删除 · ⌘T 返回历史 · 放入 30 天后自动删除"
-            }
+            primaryHint.update(key: "↩", verb: "恢复")
+            deleteHint.update(key: "⌘⌫", verb: "永久删除")
+            listToggleHint.update(key: "⌘T", verb: "返回历史")
+        }
+        if let openActionTitle {
+            openHint.update(key: "⌘↩", verb: openActionTitle)
+            openHint.isHidden = false
+        } else {
+            openHint.isHidden = true
         }
     }
 
@@ -1320,40 +1749,70 @@ final class PanelController: NSObject {
         }
         banner?.label.stringValue = message ?? ""
         banner?.view.isHidden = message == nil
-        listTopConstraint?.constant = Self.searchHeight + (isBannerVisible ? Self.bannerHeight : 0)
+        updateTopStripsLayout()
     }
 
     private func makeBanner() -> (view: NSView, label: NSTextField)? {
-        guard let content = listCard.contentView else { return nil }
-        let icon = NSImageView(image: NSImage(systemSymbolName: "exclamationmark.triangle.fill", accessibilityDescription: nil) ?? NSImage())
-        icon.contentTintColor = .systemYellow
+        let iconConfig = NSImage.SymbolConfiguration(pointSize: 12.5, weight: .semibold)
+        let icon = NSImageView(
+            image: NSImage(systemSymbolName: "exclamationmark.triangle.fill", accessibilityDescription: nil)?
+                .withSymbolConfiguration(iconConfig) ?? NSImage()
+        )
+        icon.contentTintColor = .systemOrange
+        icon.setContentHuggingPriority(.required, for: .horizontal)
+        icon.setContentCompressionResistancePriority(.required, for: .horizontal)
+
         let label = NSTextField(labelWithString: "")
-        label.font = .systemFont(ofSize: 12)
+        label.font = .systemFont(ofSize: 11.5)
+        label.textColor = .labelColor
         label.lineBreakMode = .byTruncatingTail
         label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         // The message stretches, so the button sits at the trailing edge.
         label.setContentHuggingPriority(.defaultLow - 1, for: .horizontal)
+
         let button = NSButton(title: "打开设置", target: self, action: #selector(bannerButtonClicked))
         button.controlSize = .small
         button.refusesFirstResponder = true
+        button.setContentHuggingPriority(.required, for: .horizontal)
+        button.setContentCompressionResistancePriority(.required, for: .horizontal)
 
-        let view = NSStackView(views: [icon, label, button])
-        view.spacing = 6
-        view.translatesAutoresizingMaskIntoConstraints = false
-        content.addSubview(view)
+        let row = NSStackView(views: [icon, label, button])
+        row.orientation = .horizontal
+        row.alignment = .centerY
+        row.spacing = 7
+        row.translatesAutoresizingMaskIntoConstraints = false
+
+        let strip = TintedStripView(tint: .systemOrange)
+        strip.translatesAutoresizingMaskIntoConstraints = false
+        strip.addSubview(row)
+        topStripsStack.insertArrangedSubview(strip, at: 0)
         NSLayoutConstraint.activate([
-            view.topAnchor.constraint(equalTo: content.topAnchor, constant: Self.searchHeight),
-            view.heightAnchor.constraint(equalToConstant: Self.bannerHeight),
-            view.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 16),
-            view.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -14),
+            strip.heightAnchor.constraint(equalToConstant: Self.bannerStripHeight),
+            strip.widthAnchor.constraint(equalToConstant: Self.width - 20),
+            row.leadingAnchor.constraint(equalTo: strip.leadingAnchor, constant: 10),
+            row.trailingAnchor.constraint(equalTo: strip.trailingAnchor, constant: -8),
+            row.centerYAnchor.constraint(equalTo: strip.centerYAnchor),
         ])
-        return (view, label)
+        return (strip, label)
     }
 
     @objc private func bannerButtonClicked() {
         let action = bannerAction
         hide()
         action?()
+    }
+
+    @objc private func clearSearchClicked() {
+        guard !searchField.stringValue.isEmpty || !query.isEmpty else { return }
+        searchField.stringValue = ""
+        query = ""
+        reload()
+        focusSearchField()
+    }
+
+    @objc private func emptyTrashClicked() {
+        hide()
+        onEmptyTrash()
     }
     private func select(_ row: Int) {
         guard rowCount > 0 else { return }

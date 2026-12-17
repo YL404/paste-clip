@@ -23,9 +23,9 @@ nonisolated struct HexColor: Equatable, Sendable {
     var rgbDescription: String {
         if hasAlpha {
             let percent = Int((alpha * 100).rounded())
-            return "RGBA \(r), \(g), \(b) · \(percent)%"
+            return "rgba(\(r), \(g), \(b), \(percent)%)"
         }
-        return "RGB \(r), \(g), \(b)"
+        return "rgb(\(r), \(g), \(b))"
     }
 
     /// Parses `text` when the entire trimmed string is a CSS-style hex color.
