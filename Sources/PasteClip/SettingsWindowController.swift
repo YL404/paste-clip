@@ -5,6 +5,52 @@ import ServiceManagement
 /// Settings window with shortcut recorder, launch-at-login switch, and storage usage controls.
 /// Created on demand and released when closed, so it costs no memory while unused.
 final class SettingsWindowController: NSObject {
+    private struct StorageSnapshot {
+        let usage: DiskUsage
+        let historyCount: Int
+        let trashCount: Int
+    }
+
+    private enum PendingCleanup {
+        case cache(beforeBytes: Int64)
+        case trash(beforeBytes: Int64?, removedCount: Int)
+    }
+
+    private enum StorageFeedback: Equatable {
+        case clearedCache(freedBytes: Int64)
+        case emptiedTrash(removedCount: Int, freedBytes: Int64)
+
+        var message: String {
+            switch self {
+            case .clearedCache(let freedBytes):
+                if freedBytes > 0 {
+                    return "已清理链接缓存，释放 \(SettingsWindowController.formatBytes(freedBytes))"
+                }
+                return "已清理链接缓存"
+            case .emptiedTrash(let removedCount, let freedBytes):
+                switch (removedCount > 0, freedBytes > 0) {
+                case (true, true):
+                    return "已清空回收站（\(removedCount.formatted()) 条，释放 \(SettingsWindowController.formatBytes(freedBytes))）"
+                case (true, false):
+                    return "已清空回收站（\(removedCount.formatted()) 条）"
+                case (false, true):
+                    return "已清空回收站，释放 \(SettingsWindowController.formatBytes(freedBytes))"
+                case (false, false):
+                    return "已清空回收站"
+                }
+            }
+        }
+
+        func isStale(for usage: DiskUsage, trashCount: Int) -> Bool {
+            switch self {
+            case .clearedCache:
+                return usage.thumbnailCacheBytes > 0
+            case .emptiedTrash:
+                return trashCount > 0
+            }
+        }
+    }
+
     private let hotKey: HotKey
     private let store: ClipStore
     private let thumbnails: ThumbnailCache
@@ -18,9 +64,14 @@ final class SettingsWindowController: NSObject {
     private var cacheDetailLabel: NSTextField?
     private var clearCacheButton: NSButton?
     private var emptyTrashButton: NSButton?
+    private var storageFeedbackRow: NSStackView?
+    private var storageFeedbackLabel: NSTextField?
     private var keyMonitor: Any?
     private var storageTask: Task<Void, Never>?
     private var cacheClearTask: Task<Void, Never>?
+    private var currentStorage: StorageSnapshot?
+    private var pendingCleanup: PendingCleanup?
+    private var storageFeedback: StorageFeedback?
 
     init(hotKey: HotKey, store: ClipStore, thumbnails: ThumbnailCache) {
         self.hotKey = hotKey
@@ -88,15 +139,34 @@ final class SettingsWindowController: NSObject {
         let actionRow = NSStackView(views: [clearCache, emptyTrash])
         actionRow.spacing = 8
 
+        let feedbackIcon = NSImageView()
+        feedbackIcon.image = NSImage(systemSymbolName: "checkmark.circle.fill", accessibilityDescription: nil)?
+            .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: NSFont.smallSystemFontSize, weight: .medium))
+        feedbackIcon.contentTintColor = .systemGreen
+        feedbackIcon.setContentHuggingPriority(.required, for: .horizontal)
+        feedbackIcon.setContentCompressionResistancePriority(.required, for: .horizontal)
+
+        let feedbackLabel = NSTextField(labelWithString: "")
+        feedbackLabel.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
+        feedbackLabel.textColor = .secondaryLabelColor
+        feedbackLabel.lineBreakMode = .byTruncatingTail
+
+        let feedbackRow = NSStackView(views: [feedbackIcon, feedbackLabel])
+        feedbackRow.spacing = 5
+        feedbackRow.alignment = .centerY
+        feedbackRow.alphaValue = 0
+        feedbackRow.setAccessibilityHidden(true)
+
         let row = NSStackView(views: [label, button])
-        let stack = NSStackView(views: [row, message, checkbox, separator, totalLabel, detailGrid, actionRow])
+        let stack = NSStackView(views: [row, message, checkbox, separator, totalLabel, detailGrid, actionRow, feedbackRow])
         stack.orientation = .vertical
         stack.alignment = .leading
         stack.spacing = 8
-        stack.edgeInsets = NSEdgeInsets(top: 20, left: 20, bottom: 20, right: 20)
+        stack.edgeInsets = NSEdgeInsets(top: 20, left: 20, bottom: 14, right: 20)
         stack.setCustomSpacing(14, after: checkbox)
         stack.setCustomSpacing(14, after: separator)
         stack.setCustomSpacing(12, after: detailGrid)
+        stack.setCustomSpacing(6, after: actionRow)
         stack.translatesAutoresizingMaskIntoConstraints = false
 
         let container = NSView()
@@ -132,6 +202,8 @@ final class SettingsWindowController: NSObject {
         cacheDetailLabel = cacheDetail
         clearCacheButton = clearCache
         emptyTrashButton = emptyTrash
+        storageFeedbackRow = feedbackRow
+        storageFeedbackLabel = feedbackLabel
         return window
     }
 
@@ -181,6 +253,7 @@ final class SettingsWindowController: NSObject {
     }
 
     private func applyStorage(_ usage: DiskUsage, historyCount: Int, trashCount: Int) {
+        currentStorage = StorageSnapshot(usage: usage, historyCount: historyCount, trashCount: trashCount)
         storageTotalLabel?.stringValue = "数据占用：\(Self.formatBytes(usage.totalBytes))"
         databaseDetailLabel?.stringValue = "\(Self.formatBytes(usage.databaseBytes))（历史 \(historyCount.formatted()) 条 · 回收站 \(trashCount.formatted()) 条）"
         imagesDetailLabel?.stringValue = "\(Self.formatBytes(usage.imagesBytes))（\(usage.imageCount.formatted()) 张）"
@@ -189,12 +262,52 @@ final class SettingsWindowController: NSObject {
             clearCacheButton?.isEnabled = usage.thumbnailCacheBytes > 0
         }
         emptyTrashButton?.isEnabled = trashCount > 0
+
+        if let completed = pendingCleanup {
+            pendingCleanup = nil
+            switch completed {
+            case .cache(let beforeBytes):
+                storageFeedback = .clearedCache(freedBytes: max(0, beforeBytes - usage.thumbnailCacheBytes))
+            case .trash(let beforeBytes, let removedCount):
+                let afterBytes = usage.databaseBytes + usage.imagesBytes
+                let freedBytes = beforeBytes.map { max(0, $0 - afterBytes) } ?? 0
+                storageFeedback = .emptiedTrash(removedCount: removedCount, freedBytes: freedBytes)
+            }
+            applyStorageFeedback(animated: true)
+        } else if let feedback = storageFeedback, feedback.isStale(for: usage, trashCount: trashCount) {
+            storageFeedback = nil
+            applyStorageFeedback(animated: false)
+        }
+    }
+
+    private func applyStorageFeedback(animated: Bool) {
+        guard let row = storageFeedbackRow, let label = storageFeedbackLabel else { return }
+        if let feedback = storageFeedback {
+            label.stringValue = feedback.message
+            row.setAccessibilityHidden(false)
+            if animated {
+                NSAnimationContext.runAnimationGroup { context in
+                    context.duration = 0.15
+                    row.animator().alphaValue = 1
+                }
+            } else {
+                row.alphaValue = 1
+            }
+        } else {
+            row.alphaValue = 0
+            label.stringValue = ""
+            row.setAccessibilityHidden(true)
+        }
     }
 
     @objc private func clearThumbnailCache() {
         guard cacheClearTask == nil else { return }
+        let beforeBytes = currentStorage?.usage.thumbnailCacheBytes ?? 0
         storageTask?.cancel()
         storageTask = nil
+        pendingCleanup = nil
+        storageFeedback = nil
+        applyStorageFeedback(animated: false)
         clearCacheButton?.isEnabled = false
         clearCacheButton?.title = "清理中…"
         let thumbnails = self.thumbnails
@@ -210,6 +323,9 @@ final class SettingsWindowController: NSObject {
             self.cacheClearTask = nil
             guard let window = self.window else { return }
             self.clearCacheButton?.title = "清理链接缓存"
+            if failure == nil {
+                self.pendingCleanup = .cache(beforeBytes: beforeBytes)
+            }
             self.refreshStorage(showLoading: false)
             if let failure {
                 let alert = NSAlert(error: failure)
@@ -223,8 +339,24 @@ final class SettingsWindowController: NSObject {
         let alert = Self.makeEmptyTrashAlert()
         alert.beginSheetModal(for: window) { [weak self] response in
             guard let self, response == .alertFirstButtonReturn else { return }
-            logged("Empty trash") { try self.store.emptyTrash() }
-            self.refreshStorage(showLoading: false)
+            let beforeBytes = self.currentStorage.map { $0.usage.databaseBytes + $0.usage.imagesBytes }
+            let beforeCount = (try? self.store.count(in: .trash, matching: "")) ?? self.currentStorage?.trashCount ?? 0
+            self.pendingCleanup = nil
+            self.storageFeedback = nil
+            self.applyStorageFeedback(animated: false)
+            do {
+                try self.store.emptyTrash()
+                self.pendingCleanup = .trash(beforeBytes: beforeBytes, removedCount: beforeCount)
+                self.refreshStorage(showLoading: false)
+            } catch {
+                log.error("Empty trash failed: \(String(describing: error), privacy: .public)")
+                self.refreshStorage(showLoading: false)
+                Task { [weak self] in
+                    guard let window = self?.window else { return }
+                    let errorAlert = NSAlert(error: error)
+                    _ = await errorAlert.beginSheetModal(for: window)
+                }
+            }
         }
     }
 
@@ -336,5 +468,10 @@ extension SettingsWindowController: NSWindowDelegate {
         cacheDetailLabel = nil
         clearCacheButton = nil
         emptyTrashButton = nil
+        storageFeedbackRow = nil
+        storageFeedbackLabel = nil
+        currentStorage = nil
+        pendingCleanup = nil
+        storageFeedback = nil
     }
 }
