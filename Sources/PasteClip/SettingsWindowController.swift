@@ -4,31 +4,32 @@ import ServiceManagement
 
 /// macOS inset grouped container matching System Settings section cards.
 private final class InsetGroupView: NSView {
-    private let cornerRadius: CGFloat = 10
+    override var wantsUpdateLayer: Bool { true }
 
-    override func draw(_ dirtyRect: NSRect) {
-        let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-        let highContrast = NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
-        let fill: NSColor = isDark
-            ? NSColor.white.withAlphaComponent(0.055)
-            : NSColor.white.withAlphaComponent(0.68)
-        let border: NSColor = isDark
-            ? NSColor.white.withAlphaComponent(highContrast ? 0.24 : 0.10)
-            : NSColor.black.withAlphaComponent(highContrast ? 0.22 : 0.08)
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+    }
 
-        let path = NSBezierPath(roundedRect: bounds, xRadius: cornerRadius, yRadius: cornerRadius)
-        fill.setFill()
-        path.fill()
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
 
-        let strokeRect = bounds.insetBy(dx: 0.5, dy: 0.5)
-        let strokePath = NSBezierPath(
-            roundedRect: strokeRect,
-            xRadius: max(cornerRadius - 0.5, 0),
-            yRadius: max(cornerRadius - 0.5, 0)
-        )
-        strokePath.lineWidth = 1
-        border.setStroke()
-        strokePath.stroke()
+    override func updateLayer() {
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            let highContrast = NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
+            let fill: NSColor = isDark
+                ? NSColor.white.withAlphaComponent(0.06)
+                : .white
+            let border: NSColor = isDark
+                ? NSColor.white.withAlphaComponent(highContrast ? 0.24 : 0.10)
+                : NSColor.black.withAlphaComponent(highContrast ? 0.22 : 0.08)
+            layer?.cornerRadius = 10
+            layer?.cornerCurve = .continuous
+            layer?.backgroundColor = fill.cgColor
+            layer?.borderWidth = 0.5
+            layer?.borderColor = border.cgColor
+        }
     }
 }
 
@@ -127,6 +128,11 @@ private final class FeedbackBannerView: NSView {
 /// Created on demand and released when closed, so it costs no memory while unused.
 final class SettingsWindowController: NSObject {
     private static let windowWidth: CGFloat = 420
+    private static let windowBackground = NSColor(name: nil) { appearance in
+        appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            ? NSColor(srgbRed: 0.133, green: 0.133, blue: 0.145, alpha: 1)
+            : NSColor(srgbRed: 0.953, green: 0.953, blue: 0.961, alpha: 1)
+    }
     private static let databaseColor = NSColor.systemBlue
     private static let imagesColor = NSColor.systemGreen
     private static let cacheColor = NSColor.systemOrange
@@ -181,6 +187,7 @@ final class SettingsWindowController: NSObject {
     private let store: ClipStore
     private let thumbnails: ThumbnailCache
     private var window: NSWindow?
+    private var rootStack: NSStackView?
     private var recordButton: NSButton?
     private var messageLabel: NSTextField?
     private var launchAtLoginSwitch: NSSwitch?
@@ -264,6 +271,10 @@ final class SettingsWindowController: NSObject {
 
         let generalDivider = HairlineView()
         generalDivider.translatesAutoresizingMaskIntoConstraints = false
+        let generalDividerRow = NSStackView(views: [generalDivider])
+        generalDividerRow.orientation = .horizontal
+        generalDividerRow.edgeInsets = NSEdgeInsets(top: 0, left: 12, bottom: 0, right: 12)
+        generalDividerRow.translatesAutoresizingMaskIntoConstraints = false
 
         let loginLabel = NSTextField(labelWithString: "开机时自动启动")
         loginLabel.font = .systemFont(ofSize: NSFont.systemFontSize)
@@ -282,7 +293,7 @@ final class SettingsWindowController: NSObject {
         loginContainer.edgeInsets = NSEdgeInsets(top: 9, left: 12, bottom: 9, right: 12)
         loginContainer.translatesAutoresizingMaskIntoConstraints = false
 
-        let generalStack = NSStackView(views: [shortcutBlock, generalDivider, loginContainer])
+        let generalStack = NSStackView(views: [shortcutBlock, generalDividerRow, loginContainer])
         generalStack.orientation = .vertical
         generalStack.alignment = .leading
         generalStack.spacing = 0
@@ -390,16 +401,32 @@ final class SettingsWindowController: NSObject {
         root.orientation = .vertical
         root.alignment = .leading
         root.spacing = 14
-        root.edgeInsets = NSEdgeInsets(top: 16, left: 16, bottom: 16, right: 16)
+        root.edgeInsets = NSEdgeInsets(top: 8, left: 16, bottom: 16, right: 16)
         root.translatesAutoresizingMaskIntoConstraints = false
 
         let container = NSView()
         container.addSubview(root)
 
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: Self.windowWidth, height: 320),
+            styleMask: [.titled, .closable, .fullSizeContentView],
+            backing: .buffered,
+            defer: true
+        )
+        window.title = "PasteClip 设置"
+        window.titlebarAppearsTransparent = true
+        window.titlebarSeparatorStyle = .none
+        window.isMovableByWindowBackground = true
+        window.backgroundColor = Self.windowBackground
+        window.contentView = container
+        window.isReleasedWhenClosed = false
+        window.delegate = self
+
         let groupWidth = Self.windowWidth - 32
         let innerWidth = groupWidth - 24
+        let topAnchor = (window.contentLayoutGuide as? NSLayoutGuide)?.topAnchor ?? container.topAnchor
         NSLayoutConstraint.activate([
-            root.topAnchor.constraint(equalTo: container.topAnchor),
+            root.topAnchor.constraint(equalTo: topAnchor),
             root.leadingAnchor.constraint(equalTo: container.leadingAnchor),
             root.trailingAnchor.constraint(equalTo: container.trailingAnchor),
             root.bottomAnchor.constraint(equalTo: container.bottomAnchor),
@@ -412,7 +439,8 @@ final class SettingsWindowController: NSObject {
             generalStack.bottomAnchor.constraint(equalTo: generalGroup.bottomAnchor),
             shortcutBlock.widthAnchor.constraint(equalToConstant: groupWidth),
             shortcutRow.widthAnchor.constraint(equalToConstant: innerWidth),
-            generalDivider.widthAnchor.constraint(equalToConstant: groupWidth),
+            generalDividerRow.widthAnchor.constraint(equalToConstant: groupWidth),
+            generalDivider.widthAnchor.constraint(equalToConstant: innerWidth),
             generalDivider.heightAnchor.constraint(equalToConstant: 0.5),
             loginContainer.widthAnchor.constraint(equalToConstant: groupWidth),
             loginRow.widthAnchor.constraint(equalToConstant: innerWidth),
@@ -438,20 +466,7 @@ final class SettingsWindowController: NSObject {
             feedbackStack.trailingAnchor.constraint(lessThanOrEqualTo: feedbackBanner.trailingAnchor, constant: -10),
         ])
 
-        let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: Self.windowWidth, height: 320),
-            styleMask: [.titled, .closable],
-            backing: .buffered,
-            defer: true
-        )
-        window.title = "PasteClip 设置"
-        window.contentView = container
-        window.isReleasedWhenClosed = false
-        window.delegate = self
-        container.layoutSubtreeIfNeeded()
-        window.setContentSize(container.fittingSize)
-        window.center()
-
+        rootStack = root
         recordButton = button
         messageLabel = message
         launchAtLoginSwitch = loginSwitch
@@ -466,6 +481,10 @@ final class SettingsWindowController: NSObject {
         emptyTrashButton = emptyTrash
         storageFeedbackBanner = feedbackBanner
         storageFeedbackLabel = feedbackLabel
+
+        self.window = window
+        resizeWindowKeepingTop()
+        window.center()
         return window
     }
 
@@ -545,14 +564,14 @@ final class SettingsWindowController: NSObject {
 
     /// Resizes the window to its updated Auto Layout height while keeping the top edge anchored.
     private func resizeWindowKeepingTop() {
-        guard let window, let content = window.contentView else { return }
-        content.layoutSubtreeIfNeeded()
-        let fitting = content.fittingSize
+        guard let window, let rootStack else { return }
+        window.contentView?.layoutSubtreeIfNeeded()
+        let titlebarHeight = window.frame.height - window.contentLayoutRect.height
+        let targetHeight = titlebarHeight + rootStack.fittingSize.height
         let currentFrame = window.frame
-        let targetFrame = window.frameRect(forContentRect: NSRect(origin: .zero, size: fitting))
-        guard abs(targetFrame.height - currentFrame.height) > 0.5 else { return }
-        let newOrigin = NSPoint(x: currentFrame.minX, y: currentFrame.maxY - targetFrame.height)
-        window.setFrame(NSRect(origin: newOrigin, size: targetFrame.size), display: true, animate: false)
+        guard abs(targetHeight - currentFrame.height) > 0.5 else { return }
+        let newOrigin = NSPoint(x: currentFrame.minX, y: currentFrame.maxY - targetHeight)
+        window.setFrame(NSRect(origin: newOrigin, size: NSSize(width: Self.windowWidth, height: targetHeight)), display: true, animate: false)
     }
 
     // MARK: - Storage
@@ -821,6 +840,7 @@ extension SettingsWindowController: NSWindowDelegate {
         storageTask?.cancel()
         storageTask = nil
         window = nil
+        rootStack = nil
         recordButton = nil
         messageLabel = nil
         launchAtLoginSwitch = nil
