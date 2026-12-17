@@ -3,16 +3,36 @@ import AppKit
 /// Borderless panel that takes keyboard focus without activating the app,
 /// so the previously active app stays frontmost and receives the paste.
 private final class ClipPanel: NSPanel {
+    private enum DragState {
+        case idle
+        case pending(startWindow: NSPoint, startScreen: NSPoint, onClick: () -> Void)
+        case dragging
+    }
+
     private static let dragThreshold: CGFloat = 4
 
     var keyEquivalentHandler: ((NSEvent) -> Bool)?
     var onModifiersChanged: ((NSEvent.ModifierFlags) -> Void)?
-    var canDragPanel: ((NSPoint) -> Bool)?
+    /// Returns a click action if a single left-press may drag the panel on movement;
+    /// nil lets AppKit deliver the event to the underlying control directly.
+    var panelDragClickHandler: ((NSPoint) -> (() -> Void)?)?
+    /// Handles a multi-click (e.g. double-click on a list row) without entering NSTableView's tracking loop.
+    var multiClickHandler: ((NSPoint) -> Bool)?
     var onDragBegin: ((NSPoint) -> Void)?
     var onDrag: ((NSPoint) -> Void)?
     var onDragEnd: (() -> Void)?
 
+    private var dragState = DragState.idle
+
     override var canBecomeKey: Bool { true }
+
+    func cancelDrag() {
+        if case .dragging = dragState {
+            onDragEnd?()
+            NSCursor.pop()
+        }
+        dragState = .idle
+    }
 
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         keyEquivalentHandler?(event) == true || super.performKeyEquivalent(with: event)
@@ -20,69 +40,57 @@ private final class ClipPanel: NSPanel {
 
     // Caught here because the search field's editor, not the panel, is first responder.
     override func sendEvent(_ event: NSEvent) {
-        if event.type == .flagsChanged {
+        switch event.type {
+        case .flagsChanged:
             onModifiersChanged?(event.modifierFlags.intersection(.deviceIndependentFlagsMask))
-        } else if event.type == .leftMouseDown,
-                  event.clickCount == 1,
-                  event.modifierFlags.intersection([.command, .option, .control, .shift]).isEmpty,
-                  canDragPanel?(event.locationInWindow) == true {
-            handlePanelDrag(with: event)
-            return
-        }
-        super.sendEvent(event)
-    }
-
-    /// Starts moving the panel as soon as the pointer moves past the drag threshold;
-    /// otherwise replays the click to the underlying view.
-    private func handlePanelDrag(with downEvent: NSEvent) {
-        let startLocation = downEvent.locationInWindow
-        let startScreenMouse = NSEvent.mouseLocation
-        var startedDragging = false
-
-        while isVisible {
-            guard let next = nextEvent(
-                matching: [.leftMouseUp, .leftMouseDragged, .rightMouseDown, .otherMouseDown, .scrollWheel],
-                until: .distantFuture,
-                inMode: .eventTracking,
-                dequeue: true
-            ) else {
-                return
-            }
-            if next.type == .leftMouseDragged {
-                let dx = next.locationInWindow.x - startLocation.x
-                let dy = next.locationInWindow.y - startLocation.y
-                if hypot(dx, dy) < Self.dragThreshold {
-                    continue
+            super.sendEvent(event)
+        case .leftMouseDown:
+            cancelDrag()
+            if event.modifierFlags.intersection([.command, .option, .control, .shift]).isEmpty {
+                if event.clickCount == 1, let onClick = panelDragClickHandler?(event.locationInWindow) {
+                    dragState = .pending(
+                        startWindow: event.locationInWindow,
+                        startScreen: NSEvent.mouseLocation,
+                        onClick: onClick
+                    )
+                    return
                 }
-                startedDragging = true
-                break
+                if event.clickCount >= 2, multiClickHandler?(event.locationInWindow) == true {
+                    return
+                }
             }
-            NSApp.postEvent(next, atStart: true)
-            super.sendEvent(downEvent)
-            return
-        }
-
-        guard startedDragging, isVisible else { return }
-
-        NSCursor.arrow.push()
-        onDragBegin?(startScreenMouse)
-        defer {
-            onDragEnd?()
-            NSCursor.pop()
-        }
-        onDrag?(NSEvent.mouseLocation)
-
-        while isVisible, let next = nextEvent(
-            matching: [.leftMouseDragged, .leftMouseUp],
-            until: .distantFuture,
-            inMode: .eventTracking,
-            dequeue: true
-        ) {
-            if next.type == .leftMouseUp {
-                break
+            super.sendEvent(event)
+        case .leftMouseDragged:
+            switch dragState {
+            case .idle:
+                super.sendEvent(event)
+            case .pending(let startWindow, let startScreen, _):
+                let dx = event.locationInWindow.x - startWindow.x
+                let dy = event.locationInWindow.y - startWindow.y
+                guard hypot(dx, dy) >= Self.dragThreshold else { return }
+                dragState = .dragging
+                NSCursor.arrow.push()
+                onDragBegin?(startScreen)
+                onDrag?(NSEvent.mouseLocation)
+            case .dragging:
+                NSCursor.arrow.set()
+                onDrag?(NSEvent.mouseLocation)
             }
-            NSCursor.arrow.set()
-            onDrag?(NSEvent.mouseLocation)
+        case .leftMouseUp:
+            switch dragState {
+            case .idle:
+                super.sendEvent(event)
+            case .pending(_, _, let onClick):
+                dragState = .idle
+                onClick()
+            case .dragging:
+                cancelDrag()
+            }
+        case .rightMouseDown:
+            cancelDrag()
+            super.sendEvent(event)
+        default:
+            super.sendEvent(event)
         }
     }
 }
@@ -584,6 +592,7 @@ final class PanelController: NSObject {
     private var visibleFrame = NSRect.zero
     private var dragStartMouse: NSPoint?
     private var dragStartCardOrigin: NSPoint?
+    private var lastClickedRow: Int?
 
     init(
         store: ClipStore,
@@ -632,6 +641,8 @@ final class PanelController: NSObject {
     }
 
     func hide() {
+        panel.cancelDrag()
+        lastClickedRow = nil
         panel.orderOut(nil)
         thumbnails.reset()
         store.clearThumbnails()
@@ -669,7 +680,8 @@ final class PanelController: NSObject {
         panel.delegate = self
         panel.keyEquivalentHandler = { [weak self] event in self?.handleKeyEquivalent(event) ?? false }
         panel.onModifiersChanged = { [weak self] flags in self?.modifiersChanged(flags) }
-        panel.canDragPanel = { [weak self] point in self?.canStartPanelDrag(at: point) ?? false }
+        panel.panelDragClickHandler = { [weak self] point in self?.panelDragClickHandler(at: point) }
+        panel.multiClickHandler = { [weak self] point in self?.handleMultiClick(at: point) ?? false }
         panel.onDragBegin = { [weak self] mouse in self?.beginDraggingPanel(at: mouse) }
         panel.onDrag = { [weak self] mouse in self?.dragPanel(to: mouse) }
         panel.onDragEnd = { [weak self] in self?.endDraggingPanel() }
@@ -993,6 +1005,7 @@ final class PanelController: NSObject {
 
     private func reload(selecting row: Int = 0) {
         isReloading = true
+        lastClickedRow = nil
         pages = [:]
         isPreviewSuppressedByScroll = false
         rowCount = logged("Count clips") { try store.count(in: list, matching: query) } ?? 0
@@ -1074,25 +1087,67 @@ final class PanelController: NSObject {
         updatePreview()
     }
 
-    private func canStartPanelDrag(at windowPoint: NSPoint) -> Bool {
-        guard let container = panel.contentView else { return false }
+    private func panelDragClickHandler(at windowPoint: NSPoint) -> (() -> Void)? {
+        guard let hit = draggableHitView(at: windowPoint) else { return nil }
+        if hit.isDescendant(of: tableView) {
+            let row = tableView.row(at: tableView.convert(windowPoint, from: nil))
+            return { [weak self] in self?.handleRowSingleClick(row) }
+        }
+        if hit.isDescendant(of: searchField)
+            || (searchField.currentEditor().map { hit.isDescendant(of: $0) } ?? false) {
+            return { [weak self] in self?.focusSearchField() }
+        }
+        return {}
+    }
+
+    private func handleMultiClick(at windowPoint: NSPoint) -> Bool {
+        guard let hit = draggableHitView(at: windowPoint), hit.isDescendant(of: tableView) else {
+            return false
+        }
+        let row = tableView.row(at: tableView.convert(windowPoint, from: nil))
+        handleRowDoubleClick(row)
+        return true
+    }
+
+    private func draggableHitView(at windowPoint: NSPoint) -> NSView? {
+        guard let container = panel.contentView else { return nil }
         let pointInContainer = container.convert(windowPoint, from: nil)
-        guard let hit = listCard.hitTest(pointInContainer) else { return false }
-        if hit.isDescendant(of: resizeHandle) { return false }
+        guard let hit = listCard.hitTest(pointInContainer) else { return nil }
+        if hit.isDescendant(of: resizeHandle) { return nil }
         if !searchField.stringValue.isEmpty,
            hit.isDescendant(of: searchField)
             || (searchField.currentEditor().map { hit.isDescendant(of: $0) } ?? false) {
-            return false
+            return nil
         }
         var view: NSView? = hit
         while let current = view {
             if current is NSButton || current is NSScroller {
-                return false
+                return nil
             }
             if current === listCard { break }
             view = current.superview
         }
-        return true
+        return hit
+    }
+
+    private func handleRowSingleClick(_ row: Int) {
+        guard row >= 0, row < rowCount else {
+            lastClickedRow = nil
+            return
+        }
+        lastClickedRow = row
+        select(row)
+    }
+
+    private func handleRowDoubleClick(_ row: Int) {
+        guard row >= 0, row < rowCount else { return }
+        if lastClickedRow == row {
+            lastClickedRow = nil
+            activate(row)
+        } else {
+            lastClickedRow = row
+            select(row)
+        }
     }
 
     private func beginDraggingPanel(at mouse: NSPoint) {
